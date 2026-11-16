@@ -40,76 +40,66 @@ impl ActiveInk {
     }
 }
 
+/// The pointer samples GTK coalesced into the motion `event`, oldest first,
+/// in the coordinates of `(x, y)`, its newest position. Without them fast
+/// strokes turn into straight segments.
+pub(crate) fn coalesced_motion(event: Option<gdk::Event>, x: f64, y: f64) -> Vec<(f64, f64)> {
+    use glib::translate::IntoGlib;
+    let Some(event) = event.filter(|e| e.event_type() == gdk::EventType::MotionNotify) else {
+        return Vec::new();
+    };
+    let Some((ex, ey)) = event.position() else {
+        return Vec::new();
+    };
+    let (dx, dy) = (x - ex, y - ey);
+    let (ix, iy) = (
+        gdk::AxisUse::X.into_glib() as usize,
+        gdk::AxisUse::Y.into_glib() as usize,
+    );
+    event
+        .history()
+        .iter()
+        .map(|coord| {
+            let axes = coord.axes();
+            (axes[ix] + dx, axes[iy] + dy)
+        })
+        .collect()
+}
+
 impl Lector {
     pub(crate) fn toggle_draw(&self) {
-        if self.draw_mode.get() {
-            self.cancel_draw();
-        } else {
-            self.begin_draw();
-        }
-    }
-
-    pub(crate) fn begin_draw(&self) {
-        if self.inner.borrow().view.doc.is_none() {
-            return;
-        }
-        self.cancel_text_placement();
-        self.inner.borrow_mut().view.selection = None;
-        self.draw_mode.set(true);
-        self.ink_stroke.borrow_mut().take();
-        // Each Draw session starts new drawings; strokes within it group per page.
-        self.ink_groups.borrow_mut().clear();
-        self.pages_box.set_cursor_from_name(Some("crosshair"));
-        self.pages_box.grab_focus();
-        self.queue_pages_draw();
-        self.update_chrome();
-    }
-
-    pub(crate) fn cancel_draw(&self) {
-        let was_drawing = self.draw_mode.replace(false);
-        self.ink_stroke.borrow_mut().take();
-        self.ink_groups.borrow_mut().clear();
-        if !was_drawing {
-            return;
-        }
-        if !self.text_placement.get() {
-            self.pages_box.set_cursor_from_name(None);
-        }
-        self.queue_pages_draw();
-        self.update_chrome();
+        self.toggle_tool(Tool::Draw);
     }
 
     pub(crate) fn begin_ink_stroke(&self, x: f64, y: f64) {
         *self.ink_stroke.borrow_mut() = self
             .hit_at(x, y)
             .map(|(page, px, py)| ActiveInk::new(page, (px, py)));
-        self.queue_pages_draw();
     }
 
     pub(crate) fn extend_ink_stroke(&self, x: f64, y: f64) {
         if self.push_ink_point(x, y) {
-            self.queue_pages_draw();
+            self.queue_ink_draw();
         }
     }
 
-    /// Adds the pointer samples GTK coalesced into one motion event, so fast
-    /// strokes keep their shape instead of turning into straight segments.
-    pub(crate) fn extend_ink_stroke_from_event(&self, event: Option<gdk::Event>, x: f64, y: f64) {
-        if let Some(event) = event.filter(|e| e.event_type() == gdk::EventType::MotionNotify) {
-            if let Some((ex, ey)) = event.position() {
-                let (dx, dy) = (x - ex, y - ey);
-                use glib::translate::IntoGlib;
-                let (ix, iy) = (
-                    gdk::AxisUse::X.into_glib() as usize,
-                    gdk::AxisUse::Y.into_glib() as usize,
-                );
-                for coord in event.history() {
-                    let axes = coord.axes();
-                    self.push_ink_point(axes[ix] + dx, axes[iy] + dy);
-                }
-            }
+    fn queue_ink_draw(&self) {
+        let page = self.ink_stroke.borrow().as_ref().map(|stroke| stroke.page);
+        if let Some(page) = page {
+            self.queue_page_draw(page);
         }
-        self.extend_ink_stroke(x, y);
+    }
+
+    /// Extends the stroke with a motion event and the samples coalesced in it.
+    pub(crate) fn extend_ink_stroke_from_event(&self, event: Option<gdk::Event>, x: f64, y: f64) {
+        let mut added = false;
+        for (hx, hy) in coalesced_motion(event, x, y) {
+            added |= self.push_ink_point(hx, hy);
+        }
+        added |= self.push_ink_point(x, y);
+        if added {
+            self.queue_ink_draw();
+        }
     }
 
     fn push_ink_point(&self, x: f64, y: f64) -> bool {
@@ -168,7 +158,7 @@ impl Lector {
                 Some(annot) => doc
                     .append_ink_stroke(stroke.page, &annot, &points)
                     .map(|_| annot),
-                None => doc.add_ink_drawing(stroke.page, &points, style),
+                None => doc.add_ink_drawing(stroke.page, &[points], style),
             }
         };
         match result {
@@ -180,11 +170,10 @@ impl Lector {
                     page: stroke.page,
                     annot,
                 });
-                self.pdf_changed(stroke.page);
+                self.pdf_changed_soon(stroke.page);
             }
-            Err(error) if error == "Stroke is too short" => self.queue_pages_draw(),
             Err(error) => {
-                self.queue_pages_draw();
+                self.queue_page_draw(stroke.page);
                 self.alert("Could not add drawing", &error);
             }
         }

@@ -36,13 +36,14 @@ Actual app captures using a fictional sample document.
 - Continuous, single, and dual page (optional separate cover so spreads start after page 1)
 - Fit width / page / height, explicit zoom, pinch-to-zoom, Ctrl+scroll, two-finger pan
 - Thumbnails, an expandable outline, and a Marks list in the side pane (F9)
-- Find (Ctrl+F), live results that scroll to the match, match-case and whole-word options, text selection and copy
+- Find (Ctrl+F), live results that scroll to the match, Enter / Shift+Enter to step, match-case and whole-word options, text selection and copy
 - Persistent yellow highlights (one mark per selection, including multi-line) and editable text notes; listed in the Marks pane
 - Reading History dialog with the latest 20 documents, page positions, and missing-file status
 - Clickable internal and external links with Back/Forward navigation
 - Normal, inverted, or Omarchy-following PDF colors
 - Rotate, fullscreen, presentation (F5)
-- Fill existing AcroForms, add embedded answer text, and draw freehand ink (signatures and marks) on nonfillable pages
+- Fill existing AcroForms, add embedded answer text, and draw freehand ink on nonfillable pages
+- Sign with a signature drawn once on a pad, kept in a private file, and placed with a click
 - Print and save a copy
 - Encrypted PDFs
 - PDF page labels such as “iv” or “A-3” in the page box
@@ -63,15 +64,29 @@ Actual app captures using a fictional sample document.
   elsewhere also places it and starts new text. Click existing added text to
   edit it, or drag it to move it. The preview uses the same font and line
   layout that is embedded, so text does not shift when placed.
-- **Handwritten marks and signatures:** choose **☰ → Draw…** (Ctrl+Shift+D) and
-  drag on the page. Strokes are smoothed and all strokes made on a page in one
-  Draw session (with one pen) form a single drawing, so a signature is one
-  object. Strokes are embedded ink annotations, not cryptographic digital
-  signatures and not Lector sidecar notes.
-- While drawing or adding text, a bar under the toolbar sets the colour
-  (black, blue, red), pen width or text size, and has **Undo** (Ctrl+Z) and
-  **Done** (Esc). Esc keeps what you wrote and leaves the tool. Ctrl+Z undoes
-  the last stroke or text change, including edits of existing text.
+- **Handwritten marks:** choose **☰ → Draw…** (Ctrl+Shift+D) and drag on the
+  page; a click leaves a dot, so an "i" or the periods of a date can be
+  written. Strokes are smoothed and all strokes made on a page in one Draw
+  session (with one pen) form a single drawing. The page is redrawn by
+  Poppler once the pen rests, so writing is not interrupted between strokes.
+- **Signature:** choose **☰ → Sign…** (Ctrl+Shift+S). The first time, a pad
+  opens: sign with the mouse, touchpad or pen at a comfortable size, then
+  **Use Signature**. The signature follows the pointer as a preview; click
+  where it goes. **+** / **−** (or the bar's buttons) resize it, the bar sets
+  pen colour and width, and the tool stays armed so further pages can be
+  initialled. Each placed signature is one drawing, and Ctrl+Z removes it
+  whole. With **Save for next time** ticked, the signature is kept in
+  `signature.toml` beside the reading history (private, not encrypted) and
+  Sign… goes straight to placing it; **New Signature…** in the bar replaces
+  it and **Delete Saved** in the pad removes it.
+- Drawings and signatures are embedded ink annotations, not cryptographic
+  digital signatures and not Lector sidecar notes.
+- While drawing, signing or adding text, a bar under the toolbar sets the
+  colour (black, blue, red), pen width, text size or signature size, and has
+  **Undo** (Ctrl+Z) and **Done** (Esc). Esc keeps what you wrote and leaves
+  the tool. Ctrl+Z undoes the last stroke, signature or text change,
+  including edits of existing text. While a tool is active, letter keys do
+  not run reader shortcuts such as **d** for dual pages.
 - Choose **Save a Copy… (Ctrl+S)** and a **different filename**. This embeds
   form values, added text, and drawings in the PDF while retaining the underlying
   document and selectable text. The original remains unchanged. Reopen the
@@ -155,12 +170,15 @@ secrets and checks Rust dependencies against the RustSec advisory database.
 |-----|--------|
 | Ctrl+O | Open |
 | Ctrl+Shift+T | Add text: click, type, Enter |
-| Ctrl+Shift+D | Draw: drag to write or sign |
-| Ctrl+Z | Undo last stroke or text change |
+| Ctrl+Shift+D | Draw: drag to write, click for a dot |
+| Ctrl+Shift+S | Sign: place the saved signature, or draw one first |
+| + / − | Resize the signature being placed |
+| Ctrl+Z | Undo last stroke, signature or text change |
 | Ctrl+Shift+F | Fill interactive form fields |
-| Esc | Finish drawing or adding text |
+| Esc | Finish drawing, signing or adding text |
 | Ctrl+S | Save a filled copy |
 | Ctrl+F | Find |
+| Enter / Shift+Enter | Next / previous match (also Ctrl+G / Ctrl+Shift+G) |
 | Ctrl+H | Reading History |
 | Ctrl+Shift+H | Highlight current selection |
 | Ctrl+Shift+N | Add a text note to current selection |
@@ -191,11 +209,14 @@ Reading history, document paths, and view preferences live in
 Annotations are stored by Lector in `$XDG_CONFIG_HOME/lector/annotations.toml`
 (falling back to `~/.config/lector/annotations.toml`), never beside the PDF.
 Print includes the current rotation and marks; Save a Copy includes form values,
-embedded Add Text answers, and ink drawings, but not Lector sidecar highlights/notes or view rotation. Both annotation and reading-state files are atomically replaced and
+embedded Add Text answers, and ink drawings, but not Lector sidecar highlights/notes or view rotation. A signature saved for next time lives in
+`$XDG_CONFIG_HOME/lector/signature.toml` until it is deleted from the
+signature pad. These files are atomically replaced and
 private to the user (`0600` on Unix). Clearing Reading History does not remove
-annotations.
+annotations or the saved signature.
 
-These files are private by file permissions, **not encrypted**. Back them up
+These files are private by file permissions, **not encrypted**; anything
+that can read your files can read the saved signature. Back them up
 if you want to keep highlights and notes. Avoid attaching them to bug reports.
 
 ## Contributing and support

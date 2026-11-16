@@ -66,27 +66,11 @@ impl Lector {
             self.confirm_discard(move |ui| ui.adopt_doc(doc));
             return;
         }
-        self.cancel_text_placement();
-        self.cancel_draw();
+        self.finish_edit_mode();
         self.reset_edit_history();
-        let opened_path = doc.path.clone();
         let restore = {
             let mut st = self.inner.borrow_mut();
-            if let Some(old) = st.view.doc.as_ref() {
-                let previous = (
-                    old.path.clone(),
-                    st.view.page,
-                    st.view.zoom,
-                    st.view.rotation,
-                );
-                remember_document_state(
-                    &mut st.session,
-                    &previous.0,
-                    previous.1,
-                    previous.2,
-                    previous.3,
-                );
-            }
+            st.remember_view();
             st.search.invalidate();
             st.session.restore(&doc.path)
         };
@@ -111,10 +95,7 @@ impl Lector {
             // Keep busy owned by the queued callback until it observes its stale generation.
             st.view.doc = Some(doc);
             st.navigation.clear();
-            let page = st.view.page;
-            let zoom = st.view.zoom;
-            let rotation = st.view.rotation;
-            remember_document_state(&mut st.session, &opened_path, page, zoom, rotation);
+            st.remember_view();
         }
         self.ignore_search_changed.set(true);
         self.search_entry.set_text("");

@@ -134,9 +134,16 @@ pub(crate) fn allocation_changed(previous: (i32, i32), current: (i32, i32)) -> b
 }
 
 pub(crate) const LIVE_SEARCH_MS: u64 = 220;
+/// How long edits must pause before the edited page renders again.
+pub(crate) const RASTER_HOLD_MS: u64 = 300;
+/// How long the view must rest before the next page is rendered ahead.
+pub(crate) const PREFETCH_IDLE_MS: u64 = 200;
 pub(crate) const FILE_CHANGE_MS: u64 = 400;
 pub(crate) const FILE_WATCH_GRACE_MS: u64 = 500;
 pub(crate) const SEARCH_SNIPPET_CHARS: usize = 48;
+/// Hits listed under the find bar. Stepping still visits every hit; a row
+/// per hit makes a common word in a long book cost tens of thousands of rows.
+pub(crate) const SEARCH_RESULT_ROWS: usize = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiskChange {
@@ -631,15 +638,23 @@ pub(crate) fn shortcut_sections() -> &'static [ShortcutSection] {
                     keys: "Ctrl+Shift+D",
                 },
                 ShortcutRow {
+                    action: "Sign PDF",
+                    keys: "Ctrl+Shift+S",
+                },
+                ShortcutRow {
+                    action: "Resize signature",
+                    keys: "+ / −",
+                },
+                ShortcutRow {
                     action: "Fill PDF form fields",
                     keys: "Ctrl+Shift+F",
                 },
                 ShortcutRow {
-                    action: "Undo last stroke or text change",
+                    action: "Undo last stroke, signature or text",
                     keys: "Ctrl+Z",
                 },
                 ShortcutRow {
-                    action: "Finish drawing or adding text",
+                    action: "Finish drawing, signing or text",
                     keys: "Esc",
                 },
                 ShortcutRow {
@@ -729,8 +744,12 @@ pub(crate) fn shortcut_sections() -> &'static [ShortcutSection] {
                     keys: "Ctrl+F",
                 },
                 ShortcutRow {
-                    action: "Find next",
-                    keys: "Ctrl+G",
+                    action: "Next / previous match",
+                    keys: "Enter / Shift+Enter",
+                },
+                ShortcutRow {
+                    action: "Next / previous match",
+                    keys: "Ctrl+G / Ctrl+Shift+G",
                 },
                 ShortcutRow {
                     action: "Copy text",

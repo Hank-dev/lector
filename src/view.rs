@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 
-use cairo::{Context, Format, ImageSurface, Operator};
+use cairo::{Context, Format, ImageSurface};
 use poppler::{Color, Rectangle, SelectionStyle};
 
 use crate::annotations::{document_rect_to_display, Annotation, AnnotationKind, DocumentRect};
@@ -74,7 +74,6 @@ pub struct PageDrawing<'a> {
     pub doc: &'a OpenDoc,
     pub geom: &'a PageGeom,
     pub rotation: i32,
-    pub invert: bool,
     pub selection: Option<Selection>,
     pub search_hits: &'a [(i32, Rectangle)],
     pub current_hit: Option<usize>,
@@ -413,22 +412,19 @@ pub fn raster_page(
     {
         let cr = Context::new(&surf).ok()?;
         cr.scale(key.width as f64 / geom.w, key.height as f64 / geom.h);
-        draw_one_page(
-            &cr,
-            PageDrawing {
-                doc,
-                geom,
-                rotation,
-                invert: pdf_mode == PdfMode::Inverted,
-                selection: None,
-                search_hits: &[],
-                current_hit: None,
-            },
-        );
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        cr.paint().ok()?;
+        if let Some(page) = doc.page(geom.index) {
+            let local = PageGeom {
+                x: 0.0,
+                y: 0.0,
+                ..*geom
+            };
+            apply_page_transform(&cr, &local, rotation);
+            page.render(&cr);
+        }
     }
-    if pdf_mode == PdfMode::Omarchy {
-        theme_surface(&mut surf, palette)?;
-    }
+    recolor_surface(&mut surf, pdf_mode, palette)?;
     Some(surf)
 }
 
@@ -436,15 +432,12 @@ fn rendered_rgb(source: [u8; 3], mode: PdfMode, palette: PdfPalette) -> [u8; 3] 
     match mode {
         PdfMode::Normal => source,
         PdfMode::Inverted => source.map(|channel| 255 - channel),
-        PdfMode::Omarchy => themed_rgb(source, palette, false),
+        PdfMode::Omarchy => themed_rgb(source, palette),
     }
 }
 
-fn themed_rgb(source: [u8; 3], palette: PdfPalette, invert: bool) -> [u8; 3] {
-    let source = source.map(|channel| {
-        let channel = if invert { 255 - channel } else { channel };
-        channel as f64 / 255.0
-    });
+fn themed_rgb(source: [u8; 3], palette: PdfPalette) -> [u8; 3] {
+    let source = source.map(|channel| channel as f64 / 255.0);
     let luma = 0.2126 * source[0] + 0.7152 * source[1] + 0.0722 * source[2];
     let chroma = source.iter().copied().fold(f64::MIN, f64::max)
         - source.iter().copied().fold(f64::MAX, f64::min);
@@ -470,22 +463,63 @@ fn themed_rgb(source: [u8; 3], palette: PdfPalette, invert: bool) -> [u8; 3] {
     output
 }
 
-fn theme_surface(surface: &mut ImageSurface, palette: PdfPalette) -> Option<()> {
+/// Surfaces smaller than this are recoloured on the calling thread.
+const RECOLOR_THREAD_PIXELS: usize = 400_000;
+const RECOLOR_MAX_THREADS: usize = 8;
+
+/// Recolours a rendered page for `mode` in place. Pages are mostly grey
+/// (paper, text and its antialiasing), so greys come from a table and flat
+/// colour runs reuse the last result; large surfaces are split over threads.
+/// Only pixel bytes cross threads, never Cairo or Poppler objects.
+fn recolor_surface(surface: &mut ImageSurface, mode: PdfMode, palette: PdfPalette) -> Option<()> {
+    if mode == PdfMode::Normal {
+        return Some(());
+    }
     surface.flush();
     let width = surface.width() as usize;
     let height = surface.height() as usize;
     let stride = surface.stride() as usize;
     {
         let mut data = surface.data().ok()?;
-        for row in data.chunks_exact_mut(stride).take(height) {
-            let (pixels, _) = row[..width * 4].as_chunks_mut::<4>();
-            for pixel in pixels {
-                let mapped =
-                    rendered_rgb([pixel[2], pixel[1], pixel[0]], PdfMode::Omarchy, palette);
-                pixel[0] = mapped[2];
-                pixel[1] = mapped[1];
-                pixel[2] = mapped[0];
+        let gray: [[u8; 3]; 256] =
+            std::array::from_fn(|value| rendered_rgb([value as u8; 3], mode, palette));
+        let recolor = |rows: &mut [u8]| {
+            let mut last = ([0_u8; 3], gray[0]);
+            for row in rows.chunks_exact_mut(stride) {
+                let (pixels, _) = row[..width * 4].as_chunks_mut::<4>();
+                for pixel in pixels {
+                    let source = [pixel[2], pixel[1], pixel[0]];
+                    let mapped = if source[0] == source[1] && source[1] == source[2] {
+                        gray[source[0] as usize]
+                    } else {
+                        if source != last.0 {
+                            last = (source, rendered_rgb(source, mode, palette));
+                        }
+                        last.1
+                    };
+                    pixel[0] = mapped[2];
+                    pixel[1] = mapped[1];
+                    pixel[2] = mapped[0];
+                }
             }
+        };
+        let pixels = &mut data[..stride * height];
+        let threads = if width * height < RECOLOR_THREAD_PIXELS {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(RECOLOR_MAX_THREADS)
+        };
+        if threads <= 1 {
+            recolor(pixels);
+        } else {
+            let band = height.div_ceil(threads) * stride;
+            std::thread::scope(|scope| {
+                for rows in pixels.chunks_mut(band) {
+                    scope.spawn(|| recolor(rows));
+                }
+            });
         }
     }
     surface.mark_dirty();
@@ -749,16 +783,21 @@ pub fn paint_ink_polyline(
     rgb: (f64, f64, f64),
     width: f64,
 ) {
-    if points.len() < 2 {
+    let Some(first) = points.first() else {
         return;
-    }
+    };
     cr.save().ok();
     cr.set_source_rgb(rgb.0, rgb.1, rgb.2);
     cr.set_line_width((width * scale).max(1.0));
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
-    cr.move_to(points[0].0 * scale, points[0].1 * scale);
-    for point in points.iter().skip(1) {
+    cr.move_to(first.0 * scale, first.1 * scale);
+    // A lone point is a tap: the round cap of an empty segment draws its dot.
+    for point in points
+        .iter()
+        .skip(1)
+        .chain(points.len().eq(&1).then_some(first))
+    {
         cr.line_to(point.0 * scale, point.1 * scale);
     }
     cr.stroke().ok();
@@ -922,45 +961,6 @@ pub fn paint_free_text_frames(
     cr.restore().ok();
 }
 
-pub fn draw_one_page(cr: &Context, drawing: PageDrawing<'_>) {
-    let local = PageGeom {
-        x: 0.0,
-        y: 0.0,
-        ..*drawing.geom
-    };
-    cr.set_source_rgb(1.0, 1.0, 1.0);
-    cr.paint().ok();
-
-    if let Some(page) = drawing.doc.page(local.index) {
-        cr.save().ok();
-        match drawing.rotation.rem_euclid(360) {
-            90 => {
-                cr.translate(local.w, 0.0);
-                cr.rotate(PI / 2.0);
-            }
-            180 => {
-                cr.translate(local.w, local.h);
-                cr.rotate(PI);
-            }
-            270 => {
-                cr.translate(0.0, local.h);
-                cr.rotate(-PI / 2.0);
-            }
-            _ => {}
-        }
-        cr.scale(local.scale.max(0.01), local.scale.max(0.01));
-        page.render(cr);
-        if drawing.invert {
-            cr.set_operator(Operator::Difference);
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.paint().ok();
-        }
-        cr.restore().ok();
-    }
-
-    draw_page_overlays(cr, drawing);
-}
-
 pub fn draw_page_overlays(cr: &Context, drawing: PageDrawing<'_>) {
     let PageDrawing {
         doc,
@@ -969,7 +969,6 @@ pub fn draw_page_overlays(cr: &Context, drawing: PageDrawing<'_>) {
         selection,
         search_hits,
         current_hit,
-        ..
     } = drawing;
     let local = PageGeom {
         x: 0.0,
@@ -1002,7 +1001,7 @@ pub fn draw_page_overlays(cr: &Context, drawing: PageDrawing<'_>) {
                 back.set_green(0xae * 257);
                 back.set_blue(0xe6 * 257);
                 cr.save().ok();
-                apply_page_transform(cr, &local, rotation, doc);
+                apply_page_transform(cr, &local, rotation);
                 page.render_selection(
                     cr,
                     &mut r,
@@ -1017,9 +1016,9 @@ pub fn draw_page_overlays(cr: &Context, drawing: PageDrawing<'_>) {
     }
 }
 
-fn apply_page_transform(cr: &Context, geom: &PageGeom, rotation: i32, doc: &OpenDoc) {
+/// Maps unrotated page points to where the page is displayed.
+fn apply_page_transform(cr: &Context, geom: &PageGeom, rotation: i32) {
     cr.translate(geom.x, geom.y);
-    let (pw, ph) = doc.size(geom.index, 0);
     match rotation.rem_euclid(360) {
         90 => {
             cr.translate(geom.w, 0.0);
@@ -1035,8 +1034,8 @@ fn apply_page_transform(cr: &Context, geom: &PageGeom, rotation: i32, doc: &Open
         }
         _ => {}
     }
-    cr.scale(geom.scale, geom.scale);
-    let _ = (pw, ph);
+    let scale = geom.scale.max(0.01);
+    cr.scale(scale, scale);
 }
 
 pub fn print_content_size(page_w: f64, page_h: f64, rotation: i32) -> (f64, f64) {
@@ -1104,7 +1103,7 @@ pub fn selection_rect(doc: &OpenDoc, page: i32, rotation: i32, sel: Selection) -
         std::mem::swap(&mut y1, &mut y2);
     }
     // Poppler's selection APIs take top-origin coordinates.  Undo the same
-    // rotation used by draw_one_page/apply_page_transform before passing the
+    // rotation used by apply_page_transform before passing the
     // rectangle through.
     let (uw, uh) = doc.size(page, 0);
     let (px1, py1, px2, py2) = match rotation.rem_euclid(360) {
@@ -1282,15 +1281,8 @@ pub fn thumbnail(
         apply_print_page_transform(&cr, pw, ph, rotation, w as f64, h as f64);
         page.render(&cr);
         cr.restore().ok()?;
-        if pdf_mode == PdfMode::Inverted {
-            cr.set_operator(Operator::Difference);
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.paint().ok()?;
-        }
     }
-    if pdf_mode == PdfMode::Omarchy {
-        theme_surface(&mut surf, palette)?;
-    }
+    recolor_surface(&mut surf, pdf_mode, palette)?;
     Some(surf)
 }
 
@@ -1634,12 +1626,10 @@ mod tests {
             ink: [208, 224, 240],
         };
 
-        assert_eq!(themed_rgb([0, 0, 0], palette, false), palette.ink);
-        assert_eq!(themed_rgb([255, 255, 255], palette, false), palette.paper);
-        assert_eq!(themed_rgb([0, 0, 0], palette, true), palette.paper);
-        assert_eq!(themed_rgb([255, 255, 255], palette, true), palette.ink);
+        assert_eq!(themed_rgb([0, 0, 0], palette), palette.ink);
+        assert_eq!(themed_rgb([255, 255, 255], palette), palette.paper);
 
-        let middle = themed_rgb([128, 128, 128], palette, false);
+        let middle = themed_rgb([128, 128, 128], palette);
         for (channel, value) in middle.iter().enumerate() {
             assert!(*value > palette.paper[channel]);
             assert!(*value < palette.ink[channel]);
@@ -1652,7 +1642,7 @@ mod tests {
             paper: [13, 11, 26],
             ink: [196, 192, 224],
         };
-        let red = themed_rgb([230, 30, 40], palette, false);
+        let red = themed_rgb([230, 30, 40], palette);
         assert!(
             red[0] > red[1] + 40,
             "red detail must remain recognizably red"
@@ -1666,7 +1656,7 @@ mod tests {
             paper: [13, 11, 26],
             ink: [196, 192, 224],
         };
-        let blue = themed_rgb([31, 78, 121], palette, false);
+        let blue = themed_rgb([31, 78, 121], palette);
         let luma =
             (0.2126 * blue[0] as f64 + 0.7152 * blue[1] as f64 + 0.0722 * blue[2] as f64) / 255.0;
         assert!(luma >= 0.5, "dark-theme headings need readable contrast");
@@ -2361,5 +2351,76 @@ mod tests {
             "highlight must alter the cached page pixels"
         );
         assert_eq!(outside, &[255, 255, 255, 255]);
+    }
+
+    /// A surface that mixes greys, flat colour runs and changing colours.
+    fn mixed_surface(width: i32, height: i32) -> ImageSurface {
+        let mut surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
+        let stride = surface.stride() as usize;
+        {
+            let mut data = surface.data().unwrap();
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let rgb = match (x / 16 + y / 8) % 4 {
+                        0 => [(x % 256) as u8; 3],
+                        1 => [200, 40, 60],
+                        2 => [(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8],
+                        _ => [255; 3],
+                    };
+                    let i = y * stride + x * 4;
+                    data[i..i + 4].copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+                }
+            }
+        }
+        surface
+    }
+
+    #[test]
+    fn recolored_surfaces_match_the_per_pixel_mapping_on_every_path() {
+        let palette = PdfPalette::default();
+        // One below and one above the size that is split over threads, with
+        // a height that does not divide evenly into bands.
+        for (width, height) in [(64, 48), (1000, 601)] {
+            assert_eq!(
+                (width * height) as usize >= RECOLOR_THREAD_PIXELS,
+                width == 1000
+            );
+            for mode in [PdfMode::Normal, PdfMode::Inverted, PdfMode::Omarchy] {
+                let mut source = mixed_surface(width, height);
+                let mut recolored = mixed_surface(width, height);
+                recolor_surface(&mut recolored, mode, palette).unwrap();
+                let stride = source.stride() as usize;
+                let before = source.data().unwrap();
+                let after = recolored.data().unwrap();
+                for y in 0..height as usize {
+                    for x in 0..width as usize {
+                        let i = y * stride + x * 4;
+                        let expected =
+                            rendered_rgb([before[i + 2], before[i + 1], before[i]], mode, palette);
+                        assert_eq!(
+                            [after[i + 2], after[i + 1], after[i], after[i + 3]],
+                            [expected[0], expected[1], expected[2], 255],
+                            "{mode:?} pixel ({x}, {y}) of {width}x{height}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_ink_point_paints_a_dot() {
+        let mut surface = ImageSurface::create(Format::ARgb32, 40, 40).unwrap();
+        {
+            let cr = Context::new(&surface).unwrap();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.paint().unwrap();
+            paint_ink_polyline(&cr, &[(10.0, 10.0)], 2.0, (0.0, 0.0, 0.0), 2.0);
+            paint_ink_polyline(&cr, &[], 2.0, (0.0, 0.0, 0.0), 2.0);
+        }
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        assert!(data[20 * stride + 20 * 4] < 60, "the tap must show");
+        assert_eq!(data[20 * stride + 30 * 4], 255, "and stay a dot");
     }
 }

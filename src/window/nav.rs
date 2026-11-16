@@ -35,17 +35,7 @@ impl Lector {
             let mut st = self.inner.borrow_mut();
             let n = st.view.doc.as_ref().map(|doc| doc.n_pages).unwrap_or(1);
             st.view.page = location.page.clamp(0, (n - 1).max(0));
-            let remember = st.view.doc.as_ref().map(|doc| {
-                (
-                    doc.path.clone(),
-                    st.view.page,
-                    st.view.zoom,
-                    st.view.rotation,
-                )
-            });
-            if let Some((path, page, zoom, rotation)) = remember {
-                remember_document_state(&mut st.session, &path, page, zoom, rotation);
-            }
+            st.remember_view();
         }
         self.reflow_restore(ViewRestore::Location(location));
         self.update_navigation_buttons();
@@ -79,17 +69,7 @@ impl Lector {
             let mut st = self.inner.borrow_mut();
             let n = st.view.doc.as_ref().map(|d| d.n_pages).unwrap_or(1);
             st.view.page = page.clamp(0, (n - 1).max(0));
-            let remember = st.view.doc.as_ref().map(|doc| {
-                (
-                    doc.path.clone(),
-                    st.view.page,
-                    st.view.zoom,
-                    st.view.rotation,
-                )
-            });
-            if let Some((path, page, zoom, rotation)) = remember {
-                remember_document_state(&mut st.session, &path, page, zoom, rotation);
-            }
+            st.remember_view();
             st.view.layout_mode
         };
         if mode != LayoutMode::Continuous {
@@ -269,6 +249,8 @@ impl Lector {
     }
 
     pub(crate) fn rotate(&self, deg: i32) {
+        // A signature preview is placed in the rotation it was aimed in.
+        self.set_sign_hover(None);
         let mut st = self.inner.borrow_mut();
         st.view.rotate_by(deg);
         st.raster_gen = st.raster_gen.wrapping_add(1);
@@ -468,7 +450,8 @@ impl Lector {
             col.set_margin_bottom(8);
             col.set_margin_start(10);
             col.set_margin_end(10);
-            col.set_widget_name("thumb-col");
+            col.set_widget_name(THUMB_COLUMN);
+            col.append(&thumb_placeholder(self.thumb_css_size(i)));
             let lab = Label::new(Some(&format!("{}", i + 1)));
             lab.add_css_class("dim-label");
             col.append(&lab);
@@ -485,6 +468,19 @@ impl Lector {
             row.set_sensitive(false);
             self.thumbs.append(&row);
         }
+    }
+
+    /// CSS size of a page's thumbnail in the current rotation. Rows reserve
+    /// it before the thumbnail is rendered, so the list keeps its length and
+    /// does not jump while thumbnails fill in.
+    fn thumb_css_size(&self, page: i32) -> (i32, i32) {
+        let st = self.inner.borrow();
+        let (width, height) = st
+            .view
+            .doc
+            .as_ref()
+            .map_or((612.0, 792.0), |doc| doc.size(page, st.view.rotation));
+        thumbnail_css_size(width, height, THUMB_CSS_WIDTH)
     }
 
     pub(crate) fn rebuild_outline(&self) {
@@ -702,7 +698,7 @@ impl Lector {
     /// again now, others when the thumbnails are shown.
     pub(crate) fn refresh_thumb(&self, page: i32) {
         if let Some(row) = self.thumbs.row_at_index(page) {
-            drop_thumb_picture(&row);
+            drop_thumb_picture(&row, self.thumb_css_size(page));
         }
         if self.inner.borrow().pane.sidebar == Sidebar::Thumbs {
             self.schedule_thumbs();
@@ -715,7 +711,7 @@ impl Lector {
         while let Some(widget) = child {
             child = widget.next_sibling();
             if let Ok(row) = widget.downcast::<gtk::ListBoxRow>() {
-                drop_thumb_picture(&row);
+                drop_thumb_picture(&row, self.thumb_css_size(row.index()));
             }
         }
         if self.inner.borrow().pane.sidebar == Sidebar::Thumbs {
@@ -737,7 +733,7 @@ impl Lector {
         if self.inner.borrow().thumb_gen != gen {
             return;
         }
-        if self.inner.borrow().pane.sidebar != Sidebar::Thumbs {
+        if self.inner.borrow().pane.sidebar != Sidebar::Thumbs || self.rasters_held() {
             return;
         }
         let v = self.thumbs_sw.vadjustment();
@@ -759,16 +755,20 @@ impl Lector {
             if y + h < top - 80.0 || y > bot + 80.0 {
                 continue;
             }
-            let Some(col) = row.child() else {
+            // The row that only says how many pages follow has no column.
+            let Some(col) = row
+                .child()
+                .and_downcast::<GtkBox>()
+                .filter(|col| col.widget_name() == THUMB_COLUMN)
+            else {
                 continue;
             };
-            if col
+            let Some(placeholder) = col
                 .first_child()
-                .and_then(|w| w.downcast::<gtk::Picture>().ok())
-                .is_some()
-            {
+                .filter(|child| !child.is::<gtk::Picture>())
+            else {
                 continue;
-            }
+            };
             let page = row.index();
             let dpr = self.page_dpr();
             let surf = {
@@ -791,15 +791,10 @@ impl Lector {
                     let pic = gtk::Picture::for_paintable(&tex);
                     pic.set_can_shrink(true);
                     pic.set_content_fit(gtk::ContentFit::Contain);
-                    let (cw, ch) = thumbnail_css_size(
-                        surf.width() as f64 / dpr.max(1.0),
-                        surf.height() as f64 / dpr.max(1.0),
-                        THUMB_CSS_WIDTH,
-                    );
+                    let (cw, ch) = self.thumb_css_size(page);
                     pic.set_size_request(cw, ch);
-                    if let Some(boxw) = col.downcast_ref::<GtkBox>() {
-                        boxw.prepend(&pic);
-                    }
+                    col.remove(&placeholder);
+                    col.prepend(&pic);
                     filled += 1;
                     if filled >= 2 {
                         let h = Handle(self.me.borrow().clone());
@@ -816,14 +811,27 @@ impl Lector {
     }
 }
 
-/// Removes a thumbnail row's picture so the fill pass renders it again.
-fn drop_thumb_picture(row: &gtk::ListBoxRow) {
-    let Some(col) = row.child() else {
+const THUMB_COLUMN: &str = "thumb-col";
+
+/// What a thumbnail row shows until its thumbnail is rendered.
+fn thumb_placeholder((width, height): (i32, i32)) -> GtkBox {
+    let placeholder = GtkBox::new(Orientation::Vertical, 0);
+    placeholder.set_size_request(width, height);
+    placeholder.set_halign(gtk::Align::Center);
+    placeholder
+}
+
+/// Empties a thumbnail row so the fill pass renders it again, at `size`.
+fn drop_thumb_picture(row: &gtk::ListBoxRow, size: (i32, i32)) {
+    let Some(col) = row
+        .child()
+        .and_downcast::<GtkBox>()
+        .filter(|col| col.widget_name() == THUMB_COLUMN)
+    else {
         return;
     };
-    if let Some(picture) = col.first_child().filter(|child| child.is::<gtk::Picture>()) {
-        if let Some(column) = col.downcast_ref::<GtkBox>() {
-            column.remove(&picture);
-        }
+    if let Some(shown) = col.first_child() {
+        col.remove(&shown);
     }
+    col.prepend(&thumb_placeholder(size));
 }

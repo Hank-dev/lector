@@ -24,52 +24,18 @@ impl Lector {
         width: i32,
         height: i32,
     ) {
-        let view_top = self.scrolled.vadjustment().value();
-        let view_h = self.scrolled.height() as f64;
-        let dpr = dpr.max(1.0);
-        let prepared = {
+        let (geom, exact_raster, visible_raster) = {
             let mut st = self.inner.borrow_mut();
             let Some(geom) = st.view.layout.page_geom(index) else {
                 return;
             };
-            let near =
-                pages_intersecting_view(&st.view.layout.pages, view_top, view_h, VIEW_PAGE_PAD)
-                    .contains(&index);
-            let key = RasterKey::from_geom(
-                &geom,
-                st.view.rotation,
-                st.view.pdf_mode,
-                st.theme.pdf_palette(),
-                dpr,
-            );
+            let key = st.raster_key(&geom, dpr.max(1.0));
             let cached = st.raster.get(&key);
             let exact_raster = cached.is_some();
             let visible_raster = cached
                 .map(|surf| (surf, 0))
                 .or_else(|| st.raster.get_page(&key));
-            Some((
-                geom,
-                near,
-                exact_raster,
-                visible_raster,
-                st.view.rotation,
-                st.view.pdf_mode == PdfMode::Inverted,
-                st.view.selection,
-                st.search.idx,
-            ))
-        };
-        let Some((
-            geom,
-            near,
-            exact_raster,
-            visible_raster,
-            rotation,
-            invert,
-            selection,
-            search_idx,
-        )) = prepared
-        else {
-            return;
+            (geom, exact_raster, visible_raster)
         };
         if let Some((surf, delta)) = visible_raster {
             // Rotate in normalized page coordinates before fitting the new CSS geometry.
@@ -89,7 +55,8 @@ impl Lector {
             paint_raster(cr, &surf, 1.0, 1.0);
             cr.restore().ok();
         }
-        if near && !exact_raster {
+        if !exact_raster {
+            // Pages away from the view are pruned when the queue is served.
             self.queue_raster(index);
         }
         let st = self.inner.borrow();
@@ -101,6 +68,7 @@ impl Lector {
             .as_ref()
             .map(|store| store.for_document(&doc.path))
             .unwrap_or(&[]);
+        let rotation = st.view.rotation;
         let (page_width, page_height) = doc.size(index, 0);
         draw_annotations(
             cr,
@@ -120,10 +88,9 @@ impl Lector {
                 doc,
                 geom: &geom,
                 rotation,
-                invert,
-                selection,
+                selection: st.view.selection,
                 search_hits: &st.search.hits,
-                current_hit: search_idx,
+                current_hit: st.search.idx,
             },
         );
         let pdf_mode = st.view.pdf_mode;
@@ -148,7 +115,21 @@ impl Lector {
                 );
             }
         }
-        if self.text_placement.get() {
+        if let Some(sign) = self.sign.borrow().as_ref() {
+            if let Some((_, x, y)) = sign.hover.filter(|(page, ..)| *page == index) {
+                let pen = self.pen.get();
+                for stroke in sign.signature.placed((x, y), sign.scale) {
+                    paint_ink_polyline(
+                        cr,
+                        &stroke,
+                        geom.scale,
+                        ink(pen.color.rgb()),
+                        pen.width.points(),
+                    );
+                }
+            }
+        }
+        if self.tool.get() == Tool::Text {
             paint_free_text_frames(
                 cr,
                 &doc.free_text_rects(index),
@@ -218,17 +199,7 @@ impl Lector {
                 let mut st = self.inner.borrow_mut();
                 if let Some(next) = continuous_scroll_page_changed(st.view.page, page) {
                     st.view.page = next;
-                    let remember = st.view.doc.as_ref().map(|doc| {
-                        (
-                            doc.path.clone(),
-                            st.view.page,
-                            st.view.zoom,
-                            st.view.rotation,
-                        )
-                    });
-                    if let Some((path, page, zoom, rotation)) = remember {
-                        remember_document_state(&mut st.session, &path, page, zoom, rotation);
-                    }
+                    st.remember_view();
                     true
                 } else {
                     false
@@ -241,17 +212,24 @@ impl Lector {
         }
     }
 
+    /// Repaints every page widget, e.g. after a change that can show on any.
     pub(crate) fn queue_pages_draw(&self) {
-        let view_top = self.scrolled.vadjustment().value();
-        let view_h = self.scrolled.height() as f64;
-        let visible = {
-            let st = self.inner.borrow();
-            pages_intersecting_view(&st.view.layout.pages, view_top, view_h, VIEW_PAGE_PAD)
-        };
-        for (index, da) in self.page_widgets.borrow().iter() {
-            if visible.contains(index) {
-                da.queue_draw();
-            }
+        for (_, da) in self.page_widgets.borrow().iter() {
+            da.queue_draw();
+        }
+    }
+
+    /// Repaints one page. Pointer-driven changes (a pen stroke, a selection,
+    /// typed text) touch one page; repainting the others costs a full-page
+    /// blit and upload each, on every motion event.
+    pub(crate) fn queue_page_draw(&self, page: i32) {
+        if let Some((_, da)) = self
+            .page_widgets
+            .borrow()
+            .iter()
+            .find(|(index, _)| *index == page)
+        {
+            da.queue_draw();
         }
     }
 
@@ -284,14 +262,7 @@ impl Lector {
                 let Some(geom) = st.view.layout.page_geom(index) else {
                     continue;
                 };
-                let key = RasterKey::from_geom(
-                    &geom,
-                    st.view.rotation,
-                    st.view.pdf_mode,
-                    st.theme.pdf_palette(),
-                    dpr,
-                );
-                if !st.raster.contains(&key) {
+                if !st.raster.contains(&st.raster_key(&geom, dpr)) {
                     pending.insert(index);
                 } else {
                     pending.remove(&index);
@@ -301,8 +272,54 @@ impl Lector {
         self.kick_raster_idle();
     }
 
+    /// True while page rendering waits for a burst of edits to end.
+    pub(crate) fn rasters_held(&self) -> bool {
+        self.ink_stroke.borrow().is_some() || self.raster_hold.borrow().is_some()
+    }
+
+    /// Postpones page rendering while edits arrive in quick succession (pen
+    /// strokes, typing in a form). Poppler renders on this thread, so
+    /// rendering after each edit would stall the next one. The old pixels
+    /// stay on screen, with new ink painted over them, until edits pause.
+    pub(crate) fn hold_rasters(&self) {
+        let pending = self.raster_hold.borrow_mut().take();
+        if let Some(timer) = pending {
+            timer.remove();
+        }
+        let h = Handle(self.me.borrow().clone());
+        let timer =
+            glib::timeout_add_local_once(Duration::from_millis(RASTER_HOLD_MS), move || {
+                if let Some(ui) = h.get() {
+                    ui.raster_hold.borrow_mut().take();
+                    ui.resume_rasters();
+                }
+            });
+        *self.raster_hold.borrow_mut() = Some(timer);
+    }
+
+    /// Ends [`Self::hold_rasters`] now, e.g. when the drawing tool is left.
+    pub(crate) fn release_rasters(&self) {
+        // Taken in its own statement: resuming reads the hold again.
+        let pending = self.raster_hold.borrow_mut().take();
+        if let Some(timer) = pending {
+            timer.remove();
+            self.resume_rasters();
+        }
+    }
+
+    fn resume_rasters(&self) {
+        self.ensure_visible_rasters();
+        if self.inner.borrow().pane.sidebar == Sidebar::Thumbs {
+            self.schedule_thumbs();
+        }
+    }
+
     pub(crate) fn kick_raster_idle(&self) {
-        if self.raster_busy.get() || self.raster_pending.borrow().is_empty() {
+        if self.raster_busy.get() || self.rasters_held() {
+            return;
+        }
+        if self.raster_pending.borrow().is_empty() {
+            self.schedule_prefetch();
             return;
         }
         self.raster_busy.set(true);
@@ -321,65 +338,104 @@ impl Lector {
             self.kick_raster_idle();
             return;
         }
-        let index = self.take_next_raster_index();
-        let Some(index) = index else {
+        let Some(index) = self.take_next_raster_index() else {
             self.raster_busy.set(false);
+            self.kick_raster_idle();
             return;
         };
         // Reuse compatible pixels during a gesture. Poppler and recoloring run
         // on this thread and would otherwise stall input at every intermediate
         // scale. Newly exposed pages without a fallback still get rendered.
-        let preview_available = if self.pinch_active.get() {
+        let preview_available = self.pinch_active.get() && {
             let mut st = self.inner.borrow_mut();
-            let key = st.view.layout.page_geom(index).map(|geom| {
-                RasterKey::from_geom(
-                    &geom,
-                    st.view.rotation,
-                    st.view.pdf_mode,
-                    st.theme.pdf_palette(),
-                    self.page_dpr(),
-                )
-            });
+            let key = st
+                .view
+                .layout
+                .page_geom(index)
+                .map(|geom| st.raster_key(&geom, self.page_dpr()));
             key.is_some_and(|key| st.raster.get_page(&key).is_some())
-        } else {
-            false
         };
-        if preview_available {
-            self.raster_busy.set(false);
-            self.kick_raster_idle();
-            return;
-        }
-        let rendered = {
-            let st = self.inner.borrow();
-            match (st.view.doc.as_ref(), st.view.layout.page_geom(index)) {
-                (Some(doc), Some(geom)) => {
-                    let dpr = self.page_dpr();
-                    let palette = st.theme.pdf_palette();
-                    let key = RasterKey::from_geom(
-                        &geom,
-                        st.view.rotation,
-                        st.view.pdf_mode,
-                        palette,
-                        dpr,
-                    );
-                    if st.raster.contains(&key) {
-                        None
-                    } else {
-                        raster_page(doc, &geom, st.view.rotation, st.view.pdf_mode, palette, dpr)
-                            .map(|surf| (key, surf))
-                    }
-                }
-                _ => None,
-            }
-        };
-        if let Some((key, surf)) = rendered {
-            self.inner.borrow_mut().raster.insert(key, surf);
-            if let Some((_, da)) = self.page_widgets.borrow().iter().find(|(i, _)| *i == index) {
-                da.queue_draw();
-            }
+        if !preview_available {
+            self.render_page_raster(index);
         }
         self.raster_busy.set(false);
         self.kick_raster_idle();
+    }
+
+    /// Renders page `index` for the current view unless that raster is cached.
+    fn render_page_raster(&self, index: i32) {
+        let dpr = self.page_dpr();
+        let rendered = {
+            let st = self.inner.borrow();
+            let (Some(doc), Some(geom)) = (st.view.doc.as_ref(), st.view.layout.page_geom(index))
+            else {
+                return;
+            };
+            let key = st.raster_key(&geom, dpr);
+            if st.raster.contains(&key) {
+                return;
+            }
+            raster_page(
+                doc,
+                &geom,
+                st.view.rotation,
+                st.view.pdf_mode,
+                st.theme.pdf_palette(),
+                dpr,
+            )
+            .map(|surf| (key, surf))
+        };
+        if let Some((key, surf)) = rendered {
+            self.inner.borrow_mut().raster.insert(key, surf);
+            self.queue_page_draw(index);
+        }
+    }
+
+    /// Once the pages near the view are rendered and the reader has paused,
+    /// renders the next page (then the previous one), so scrolling on finds
+    /// it ready instead of stalling on Poppler mid-scroll.
+    fn schedule_prefetch(&self) {
+        let gen = self.prefetch_gen.get().wrapping_add(1);
+        self.prefetch_gen.set(gen);
+        let h = Handle(self.me.borrow().clone());
+        glib::timeout_add_local_once(Duration::from_millis(PREFETCH_IDLE_MS), move || {
+            if let Some(ui) = h.get() {
+                if ui.prefetch_gen.get() == gen {
+                    ui.prefetch_one();
+                }
+            }
+        });
+    }
+
+    fn prefetch_one(&self) {
+        if self.raster_busy.get()
+            || self.rasters_held()
+            || self.pinch_active.get()
+            || !self.raster_pending.borrow().is_empty()
+        {
+            return;
+        }
+        let dpr = self.page_dpr();
+        let near = self.visible_canvas_pages();
+        let target = {
+            let st = self.inner.borrow();
+            // Other layouts hold only the pages on screen.
+            if st.view.layout_mode != LayoutMode::Continuous {
+                return;
+            }
+            let (Some(first), Some(last)) = (near.first(), near.last()) else {
+                return;
+            };
+            [last + 1, first - 1]
+                .into_iter()
+                .filter_map(|index| st.view.layout.page_geom(index))
+                .find(|geom| !st.raster.contains(&st.raster_key(geom, dpr)))
+                .map(|geom| geom.index)
+        };
+        if let Some(index) = target {
+            self.render_page_raster(index);
+            self.schedule_prefetch();
+        }
     }
 
     pub(crate) fn take_next_raster_index(&self) -> Option<i32> {
@@ -639,7 +695,7 @@ impl Lector {
             PageStructure::from_layout(st.view.layout_mode, &st.view.layout)
         };
         if self.rendered_structure.borrow().as_ref() == Some(&structure) {
-            self.resize_page_widgets();
+            self.sync_visible_page_widgets();
         } else {
             self.rebuild_pages();
         }
@@ -647,10 +703,6 @@ impl Lector {
         self.apply_view_restore(restore);
         self.schedule_view_restore(restore);
         self.ensure_visible_rasters();
-    }
-
-    pub(crate) fn resize_page_widgets(&self) {
-        self.sync_visible_page_widgets();
     }
 
     pub(crate) fn visible_canvas_pages(&self) -> Vec<i32> {

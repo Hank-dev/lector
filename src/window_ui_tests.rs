@@ -1289,7 +1289,7 @@ fn actual_document_menu_actions_follow_open_state() {
     app.register(gio::Cancellable::NONE).unwrap();
     let ui = Lector::new(&app);
 
-    assert_eq!(ui.document_menu_items.borrow().len(), 11);
+    assert_eq!(ui.document_menu_items.borrow().len(), 12);
     assert!(ui
         .document_menu_items
         .borrow()
@@ -1372,7 +1372,7 @@ fn actual_draw_stroke_commits_and_can_be_removed() {
         .find(|b| widget_tree_has_label(b.upcast_ref(), "Draw…"))
         .expect("Draw menu action missing");
     button.emit_clicked();
-    assert!(ui.draw_mode.get());
+    assert!(ui.tool.get() == Tool::Draw);
     assert_eq!(
         ui.pages_box.cursor().and_then(|c| c.name()).as_deref(),
         Some("crosshair")
@@ -1436,7 +1436,7 @@ fn actual_draw_stroke_commits_and_can_be_removed() {
         1
     );
     assert!(
-        ui.draw_mode.get(),
+        ui.tool.get() == Tool::Draw,
         "drawing stays armed for the next stroke"
     );
     assert!(ui.pdf_dirty.get());
@@ -1496,7 +1496,7 @@ fn actual_draw_stroke_commits_and_can_be_removed() {
         ui.key(Key::Escape, gdk::ModifierType::empty()),
         glib::Propagation::Stop
     );
-    assert!(!ui.draw_mode.get());
+    assert!(ui.tool.get() != Tool::Draw);
     assert!(ui.pages_box.cursor().is_none());
     ui.hold.borrow_mut().take();
     ui.window.set_visible(false);
@@ -1731,7 +1731,7 @@ fn actual_text_tool_edits_commits_moves_and_undoes() {
         ui.key(Key::Escape, gdk::ModifierType::empty()),
         glib::Propagation::Stop
     );
-    assert!(!ui.text_placement.get());
+    assert!(ui.tool.get() != Tool::Text);
     assert!(ui.keys.im_context().is_none());
     assert_eq!(texts(&ui), vec!["Hello"]);
 
@@ -1851,7 +1851,7 @@ fn actual_draw_tool_groups_by_pen_and_undoes_strokes() {
     assert_eq!(counts(&ui), (0, 0));
     assert!(!ui.edit_bar.undo.is_sensitive());
     ui.key(Key::Escape, gdk::ModifierType::empty());
-    assert!(!ui.draw_mode.get());
+    assert!(ui.tool.get() != Tool::Draw);
     assert!(!ui.edit_bar.revealer.reveals_child());
     ui.hold.borrow_mut().take();
     ui.window.set_visible(false);
@@ -2062,7 +2062,7 @@ fn actual_refused_document_keeps_unsaved_edits() {
     ui.add_text_dialog();
     press(&ui, 100., 200.);
     type_keys(&ui, &[Key::H, Key::i]);
-    ui.cancel_text_placement();
+    ui.finish_edit_mode();
     assert!(ui.pdf_dirty.get());
     let empty = crate::doc::write_test_pdf("no-pages", &[]);
     let refused = OpenDoc::open(&empty, None).expect("Poppler opens a page-less PDF");
@@ -2515,6 +2515,403 @@ fn actual_dragged_selection_updates_annotation_items_when_the_menu_opens() {
     );
     assert!(ui.note_item.is_sensitive());
     popover.popdown();
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+fn ink_counts(ui: &Lector) -> (usize, usize) {
+    let st = ui.inner.borrow();
+    let doc = st.view.doc.as_ref().unwrap();
+    (
+        doc.ink_annotations().len(),
+        doc.ink_document_strokes(0).len(),
+    )
+}
+
+fn page_raster_key(ui: &Lector, page: i32) -> RasterKey {
+    let st = ui.inner.borrow();
+    st.raster_key(&st.view.layout.page_geom(page).unwrap(), ui.page_dpr())
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_sign_tool_stamps_one_drawing_and_undoes_it() {
+    let (ui, path) = markup_window("org.omarchy.LectorSignToolTest", "sign-tool");
+    let none = gdk::ModifierType::empty();
+    let ctrl = gdk::ModifierType::CONTROL_MASK;
+    let signature = crate::signature::Signature::from_pad(
+        &[
+            vec![(100.0, 60.0), (220.0, 140.0), (340.0, 60.0)],
+            vec![(240.0, 30.0)],
+        ],
+        560.0,
+    )
+    .unwrap();
+    ui.toggle_draw();
+    ui.start_sign(signature.clone());
+    assert_eq!(
+        ui.tool.get(),
+        Tool::Sign,
+        "starting a tool leaves the other"
+    );
+    assert_eq!(ui.edit_bar.title.text().as_str(), "Sign");
+    assert_eq!(ui.edit_bar.size_label.text().as_str(), "100%");
+    assert!(ui.edit_bar.new_signature.is_visible());
+
+    ui.drag_end(None);
+    assert_eq!(ink_counts(&ui), (0, 0), "no preview, nothing to place");
+
+    let (x, y) = page_point(&ui, 300., 400.);
+    ui.sign_hover(x, y);
+    assert!(ui.sign.borrow().as_ref().unwrap().hover.is_some());
+    ui.drag_end(Some((x, y)));
+    assert_eq!(
+        ink_counts(&ui),
+        (1, 2),
+        "the line and the dot are one drawing"
+    );
+    assert!(ui.pdf_dirty.get());
+    assert_eq!(ui.tool.get(), Tool::Sign, "the stamp stays armed");
+    assert!(
+        ui.sign.borrow().as_ref().unwrap().hover.is_none(),
+        "the preview must not cover the placed signature"
+    );
+    for (_, points) in ui
+        .inner
+        .borrow()
+        .view
+        .doc
+        .as_ref()
+        .unwrap()
+        .ink_document_strokes(0)
+    {
+        for (px, py) in points {
+            assert!(
+                (px - 300.0).abs() <= signature.width / 2.0 + 1.0
+                    && (py - 400.0).abs() <= signature.height / 2.0 + 1.0,
+                "({px}, {py}) is not where the signature was placed"
+            );
+        }
+    }
+
+    // Near a corner the whole signature still lands on the page.
+    let (cx, cy) = page_point(&ui, 2., 2.);
+    ui.sign_hover(cx, cy);
+    let (_, hx, hy) = ui.sign.borrow().as_ref().unwrap().hover.unwrap();
+    assert!(hx >= signature.width / 2.0 - 0.01 && hy >= signature.height / 2.0 - 0.01);
+    assert_eq!(ui.key(Key::plus, none), glib::Propagation::Stop);
+    assert_eq!(ui.edit_bar.size_label.text().as_str(), "115%");
+    ui.rotate(90);
+    assert!(
+        ui.sign.borrow().as_ref().unwrap().hover.is_none(),
+        "a preview aimed before rotating must not be placed after it"
+    );
+    ui.rotate(-90);
+    ui.sign_hover(cx, cy);
+    let (_, hx, hy) = ui.sign.borrow().as_ref().unwrap().hover.unwrap();
+    assert!(
+        hx >= signature.width * 1.15 / 2.0 - 0.01 && hy >= signature.height * 1.15 / 2.0 - 0.01,
+        "a larger stamp moves in from the edge"
+    );
+    ui.place_signature();
+    assert_eq!(ink_counts(&ui), (2, 4));
+
+    assert_eq!(ui.key(Key::z, ctrl), glib::Propagation::Stop);
+    assert_eq!(ink_counts(&ui), (1, 2), "undo removes a whole signature");
+    ui.key(Key::z, ctrl);
+    assert_eq!(ink_counts(&ui), (0, 0));
+
+    assert_eq!(ui.key(Key::Escape, none), glib::Propagation::Stop);
+    assert_eq!(ui.tool.get(), Tool::None);
+    assert!(ui.sign.borrow().is_none());
+    assert!(ui.pages_box.cursor().is_none());
+    assert!(!ui.edit_bar.revealer.reveals_child());
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_signature_pad_enables_use_once_something_is_drawn() {
+    let (ui, path) = markup_window("org.omarchy.LectorSignPadTest", "sign-pad");
+    let dialog = ui.signature_dialog(Some("it was damaged"));
+    assert!(widget_tree_has_label(
+        dialog.upcast_ref(),
+        "The saved signature could not be used: it was damaged"
+    ));
+    let buttons = form_widgets(dialog.upcast_ref())
+        .into_iter()
+        .filter_map(|w| w.downcast::<Button>().ok())
+        .collect::<Vec<_>>();
+    let button = |label: &str| {
+        buttons
+            .iter()
+            .find(|b| b.label().as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("{label} button missing"))
+            .clone()
+    };
+    let accept = button("Use Signature");
+    assert!(!accept.is_sensitive(), "an empty pad is not a signature");
+    let pad = form_widgets(dialog.upcast_ref())
+        .into_iter()
+        .find_map(|w| w.downcast::<DrawingArea>().ok())
+        .expect("signature pad missing");
+    let controllers = pad.observe_controllers();
+    let drag = (0..controllers.n_items())
+        .filter_map(|i| controllers.item(i).and_downcast::<GestureDrag>())
+        .next()
+        .unwrap();
+    drag.emit_by_name::<()>("drag-begin", &[&120.0_f64, &90.0_f64]);
+    assert!(accept.is_sensitive());
+    button("Clear").emit_clicked();
+    assert!(!accept.is_sensitive());
+    dialog.destroy();
+    assert_eq!(ui.tool.get(), Tool::None, "closing the pad signs nothing");
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_pen_strokes_postpone_the_page_render_until_they_pause() {
+    let (ui, path) = markup_window("org.omarchy.LectorInkHoldTest", "ink-hold");
+    let context = glib::MainContext::default();
+    let key = page_raster_key(&ui, 0);
+    assert!(ui.inner.borrow().raster.contains(&key));
+    let stroke = |ui: &Lector, y: f64| {
+        let (x0, y0) = page_point(ui, 80., y);
+        let (x1, y1) = page_point(ui, 200., y + 20.);
+        ui.drag_begin(x0, y0);
+        assert!(ui.rasters_held(), "nothing renders while the pen is down");
+        ui.drag_update(x1, y1);
+        ui.finish_ink_stroke();
+    };
+    ui.toggle_draw();
+    stroke(&ui, 100.);
+    assert!(ui.rasters_held());
+    drain_for(&context, 120);
+    {
+        let mut st = ui.inner.borrow_mut();
+        assert!(!st.raster.contains(&key), "no render between strokes");
+        assert!(
+            st.raster.get_page(&key).is_some(),
+            "the old pixels stay on screen meanwhile"
+        );
+    }
+    // A second stroke restarts the wait.
+    stroke(&ui, 150.);
+    drain_for(&context, 120);
+    assert!(!ui.inner.borrow().raster.contains(&key));
+    drain_for(&context, RASTER_HOLD_MS + 300);
+    assert!(
+        ui.inner.borrow().raster.contains(&key),
+        "the page renders once the pen rests"
+    );
+    assert!(!ui.rasters_held());
+
+    // Leaving the tool does not wait for the pause.
+    stroke(&ui, 200.);
+    assert!(!ui.inner.borrow().raster.contains(&key));
+    ui.key(Key::Escape, gdk::ModifierType::empty());
+    assert!(!ui.rasters_held());
+    drain_for(&context, 150);
+    assert!(ui.inner.borrow().raster.contains(&key));
+    assert_eq!(ink_counts(&ui), (1, 3));
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_click_in_draw_mode_leaves_a_dot() {
+    let (ui, path) = markup_window("org.omarchy.LectorInkDotTest", "ink-dot-ui");
+    ui.toggle_draw();
+    let (x, y) = page_point(&ui, 150., 250.);
+    ui.drag_begin(x, y);
+    ui.drag_end(Some((x, y)));
+    assert_eq!(ink_counts(&ui), (1, 1), "a click is the dot of an i");
+    // A dot joins the drawing of the strokes around it.
+    let (x1, y1) = page_point(&ui, 150., 270.);
+    let (x2, y2) = page_point(&ui, 150., 320.);
+    ui.drag_begin(x1, y1);
+    ui.drag_end(Some((x2, y2)));
+    assert_eq!(ink_counts(&ui), (1, 2));
+    ui.key(Key::z, gdk::ModifierType::CONTROL_MASK);
+    ui.key(Key::z, gdk::ModifierType::CONTROL_MASK);
+    assert_eq!(ink_counts(&ui), (0, 0));
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_resting_view_renders_the_next_page_ahead() {
+    let (ui, path) = search_window("org.omarchy.LectorPrefetchTest", "prefetch", &[""; 12]);
+    let context = glib::MainContext::default();
+    ui.inner.borrow_mut().view.pdf_mode = PdfMode::Normal;
+    ui.set_layout(LayoutMode::Continuous);
+    ui.set_zoom(Zoom::Custom(1.0));
+    ui.window.present();
+    drain_for(&context, 400);
+    let near = ui.visible_canvas_pages();
+    let next = near.last().unwrap() + 1;
+    assert!(next < 12, "fixture must have a page beyond the view");
+    drain_for(&context, PREFETCH_IDLE_MS * 2 + 400);
+    assert!(
+        ui.inner
+            .borrow()
+            .raster
+            .contains(&page_raster_key(&ui, next)),
+        "page {next} must be rendered while the view rests on {near:?}"
+    );
+    assert!(
+        !ui.inner
+            .borrow()
+            .raster
+            .contains(&page_raster_key(&ui, next + 2)),
+        "only the neighbouring page is rendered ahead"
+    );
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_long_result_lists_are_capped_and_enter_steps() {
+    // Ten hits a page: more hits than the list shows.
+    let page = (0..10)
+        .map(|line| format!("BT /F1 12 Tf 72 {} Td (needle) Tj ET", 700 - line * 30))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pages = vec![page.as_str(); SEARCH_RESULT_ROWS / 10 + 3];
+    let (ui, path) = search_window("org.omarchy.LectorSearchCapTest", "search-cap", &pages);
+    let context = glib::MainContext::default();
+    ui.show_search();
+    ui.search("needle");
+    drain_for(&context, 2500);
+    let hits = ui.inner.borrow().search.hits.len();
+    assert_eq!(hits, SEARCH_RESULT_ROWS + 30);
+    assert_eq!(
+        search_result_count(&ui),
+        SEARCH_RESULT_ROWS + 1,
+        "the listed hits and one row saying there are more"
+    );
+    let more = ui
+        .search_results
+        .row_at_index(SEARCH_RESULT_ROWS as i32)
+        .unwrap();
+    assert!(!more.is_activatable() && !more.is_selectable());
+
+    // Enter on the query already searched steps instead of starting over.
+    ui.search_entry.set_text("needle");
+    ui.cancel_live_search();
+    assert_eq!(ui.inner.borrow().search.idx, Some(0));
+    ui.search_or_step("needle");
+    ui.search_or_step(" needle ");
+    assert_eq!(ui.inner.borrow().search.idx, Some(2));
+    assert_eq!(
+        ui.inner.borrow().search.hits.len(),
+        hits,
+        "not searched again"
+    );
+    ui.search_entry.grab_focus();
+    let shift = gdk::ModifierType::SHIFT_MASK;
+    if ui.search_entry.has_focus() {
+        assert_eq!(ui.key(Key::Return, shift), glib::Propagation::Stop);
+        assert_eq!(ui.inner.borrow().search.idx, Some(1));
+    }
+    // Stepping past the listed hits keeps working without more rows.
+    ui.inner.borrow_mut().search.idx = Some(hits - 2);
+    ui.search_step(1);
+    assert_eq!(ui.inner.borrow().search.idx, Some(hits - 1));
+    assert_eq!(search_result_count(&ui), SEARCH_RESULT_ROWS + 1);
+    ui.search_or_step("other");
+    drain_for(&context, 400);
+    assert_eq!(search_result_count(&ui), 0, "a new query searches again");
+    ui.hold.borrow_mut().take();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_typing_with_a_tool_active_does_not_run_reader_shortcuts() {
+    let (ui, path) = markup_window("org.omarchy.LectorToolKeysTest", "tool-keys");
+    let none = gdk::ModifierType::empty();
+    let layout = |ui: &Lector| ui.inner.borrow().view.layout_mode;
+    assert_eq!(layout(&ui), LayoutMode::Single);
+    // Text tool, nothing being typed: letters and Backspace do nothing.
+    ui.add_text_dialog();
+    for key in [
+        Key::c,
+        Key::d,
+        Key::w,
+        Key::a,
+        Key::n,
+        Key::space,
+        Key::BackSpace,
+    ] {
+        assert_eq!(ui.key(key, none), glib::Propagation::Proceed, "{key:?}");
+    }
+    assert_eq!(layout(&ui), LayoutMode::Single);
+    assert_eq!(ui.inner.borrow().view.zoom, Zoom::FitWidth);
+    assert_eq!(ui.tool.get(), Tool::Text);
+    // Without a tool the same key is the layout shortcut again.
+    ui.key(Key::Escape, none);
+    assert_eq!(ui.key(Key::c, none), glib::Propagation::Stop);
+    assert_eq!(layout(&ui), LayoutMode::Continuous);
+    // Caps Lock reports upper-case keyvals; Ctrl shortcuts still apply.
+    assert!(!ui.find_bar.reveals_child());
+    assert_eq!(
+        ui.key(Key::F, gdk::ModifierType::CONTROL_MASK),
+        glib::Propagation::Stop
+    );
+    assert!(ui.find_bar.reveals_child());
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_thumbnail_rows_keep_their_size_while_filling() {
+    let (ui, path) = search_window("org.omarchy.LectorThumbSizeTest", "thumb-size", &[""; 30]);
+    let context = glib::MainContext::default();
+    ui.window.present();
+    ui.set_sidebar_visible(true);
+    ui.stack.set_visible_child_name("thumbs");
+    let first_child = |index: i32| {
+        ui.thumbs
+            .row_at_index(index)
+            .and_then(|row| row.child())
+            .and_then(|col| col.first_child())
+            .expect("thumbnail row content")
+    };
+    let size = |widget: &gtk::Widget| (widget.width_request(), widget.height_request());
+    // Nothing is rendered yet: every row already has its thumbnail's size.
+    let portrait = thumbnail_css_size(612.0, 792.0, THUMB_CSS_WIDTH);
+    for index in [0, 29] {
+        let waiting = first_child(index);
+        assert!(!waiting.is::<gtk::Picture>());
+        assert_eq!(size(&waiting), portrait, "row {index} reserves its size");
+    }
+    drain_for(&context, 500);
+    let filled = first_child(0);
+    assert!(filled.is::<gtk::Picture>(), "visible rows are rendered");
+    assert_eq!(size(&filled), portrait, "filling a row does not resize it");
+    // Rotating empties the rows and reserves the turned pages' size.
+    ui.rotate(90);
+    let turned = first_child(0);
+    assert!(!turned.is::<gtk::Picture>());
+    assert_eq!(
+        size(&turned),
+        thumbnail_css_size(792.0, 612.0, THUMB_CSS_WIDTH)
+    );
     ui.hold.borrow_mut().take();
     ui.window.set_visible(false);
     std::fs::remove_file(path).unwrap();

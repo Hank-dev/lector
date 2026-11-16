@@ -49,10 +49,11 @@ mod helpers;
 mod ink;
 mod nav;
 mod search;
+mod sign;
 mod state;
 mod widgets;
 
-pub(crate) use edit_bar::{EditBar, EditUndo, Pen};
+pub(crate) use edit_bar::{EditBar, EditUndo, Pen, Tool};
 pub(crate) use helpers::*;
 pub(crate) use state::*;
 pub(crate) use widgets::*;
@@ -60,8 +61,8 @@ pub(crate) use widgets::*;
 pub struct Lector {
     window: ApplicationWindow,
     pdf_dirty: Cell<bool>,
-    text_placement: Cell<bool>,
-    draw_mode: Cell<bool>,
+    tool: Cell<Tool>,
+    sign: RefCell<Option<sign::SignTool>>,
     ink_stroke: RefCell<Option<ink::ActiveInk>>,
     text_draft: RefCell<Option<forms::TextDraft>>,
     text_press: RefCell<Option<forms::TextPress>>,
@@ -120,6 +121,8 @@ pub struct Lector {
     raster_pending: RefCell<HashSet<i32>>,
     sidebar_ready: Cell<u8>,
     raster_busy: Cell<bool>,
+    raster_hold: RefCell<Option<glib::SourceId>>,
+    prefetch_gen: Cell<u64>,
     pinch_active: Cell<bool>,
     inner: Rc<RefCell<Inner>>,
     css: CssProvider,

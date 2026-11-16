@@ -69,7 +69,7 @@ impl Lector {
             return glib::Propagation::Stop;
         }
 
-        if key == Key::Escape && (self.draw_mode.get() || self.text_placement.get()) {
+        if key == Key::Escape && self.tool.get() != Tool::None {
             self.finish_edit_mode();
             self.inner.borrow_mut().view.selection = None;
             return glib::Propagation::Stop;
@@ -82,9 +82,7 @@ impl Lector {
             && matches!(key, Key::z | Key::Z)
             && !self.search_entry.has_focus()
             && !self.page_entry.has_focus()
-            && (self.draw_mode.get()
-                || self.text_placement.get()
-                || !self.edit_undo.borrow().is_empty())
+            && (self.tool.get() != Tool::None || !self.edit_undo.borrow().is_empty())
         {
             self.undo_edit();
             return glib::Propagation::Stop;
@@ -92,6 +90,11 @@ impl Lector {
         if self.search_entry.has_focus() && !ctrl {
             if key == Key::Escape {
                 self.hide_search();
+                return glib::Propagation::Stop;
+            }
+            // Plain Enter activates the entry, which steps forward.
+            if shift && matches!(key, Key::Return | Key::KP_Enter | Key::ISO_Enter) {
+                self.search_step(-1);
                 return glib::Propagation::Stop;
             }
             return glib::Propagation::Proceed;
@@ -114,6 +117,10 @@ impl Lector {
                     self.toggle_draw();
                     return glib::Propagation::Stop;
                 }
+                Key::s | Key::S => {
+                    self.sign();
+                    return glib::Propagation::Stop;
+                }
                 Key::f | Key::F => {
                     if let Some(dialog) = self.forms_dialog() {
                         dialog.present();
@@ -121,6 +128,18 @@ impl Lector {
                     return glib::Propagation::Stop;
                 }
                 _ => {}
+            }
+        }
+
+        if self.tool.get() == Tool::Sign && !ctrl {
+            let larger = match key {
+                Key::plus | Key::equal | Key::KP_Add => Some(true),
+                Key::minus | Key::KP_Subtract => Some(false),
+                _ => None,
+            };
+            if let Some(larger) = larger {
+                self.step_sign_scale(larger);
+                return glib::Propagation::Stop;
             }
         }
 
@@ -134,7 +153,8 @@ impl Lector {
         }
 
         if ctrl {
-            match key {
+            // Caps Lock and Shift report the upper-case keyval.
+            match key.to_lower() {
                 Key::o => {
                     self.open_dialog();
                     return glib::Propagation::Stop;
@@ -151,8 +171,7 @@ impl Lector {
                     self.show_search();
                     return glib::Propagation::Stop;
                 }
-                // With Shift held, GTK reports the upper-case keyval.
-                Key::g | Key::G => {
+                Key::g => {
                     self.search_step(if shift { -1 } else { 1 });
                     return glib::Propagation::Stop;
                 }
@@ -164,7 +183,7 @@ impl Lector {
                     self.window.close();
                     return glib::Propagation::Stop;
                 }
-                Key::r | Key::R => {
+                Key::r => {
                     if shift {
                         self.reload();
                     } else {
@@ -239,6 +258,16 @@ impl Lector {
                 adjustment.set_value(target);
                 return glib::Propagation::Stop;
             }
+        }
+
+        // While a tool is active, typed characters must not run the reader's
+        // letter shortcuts: a stray "d" after placing text would switch to
+        // dual pages, and Backspace would turn the page.
+        if self.tool.get() != Tool::None
+            && !ctrl
+            && (key == Key::BackSpace || key.to_unicode().is_some_and(|c| !c.is_control()))
+        {
+            return glib::Propagation::Proceed;
         }
 
         match key {

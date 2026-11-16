@@ -4,6 +4,7 @@ mod doc;
 mod form_tests;
 mod persist;
 mod session;
+mod signature;
 mod theme;
 mod view;
 mod window;

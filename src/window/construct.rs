@@ -303,8 +303,8 @@ impl Lector {
         let ui = Rc::new(Self {
             window: window.clone(),
             pdf_dirty: Cell::new(false),
-            text_placement: Cell::new(false),
-            draw_mode: Cell::new(false),
+            tool: Cell::new(Tool::None),
+            sign: RefCell::new(None),
             ink_stroke: RefCell::new(None),
             text_draft: RefCell::new(None),
             text_press: RefCell::new(None),
@@ -361,6 +361,8 @@ impl Lector {
             raster_pending: RefCell::new(HashSet::new()),
             sidebar_ready: Cell::new(0),
             raster_busy: Cell::new(false),
+            raster_hold: RefCell::new(None),
+            prefetch_gen: Cell::new(0),
             pinch_active: Cell::new(false),
             inner,
             css,
@@ -403,14 +405,24 @@ impl Lector {
             &menu_col,
             "FILE",
             &[
-                ("document-open-symbolic", "Open…", "Ctrl+O", menu_open),
+                (
+                    "document-open-symbolic",
+                    "Open…",
+                    "Ctrl+O",
+                    Lector::open_dialog,
+                ),
                 (
                     "document-save-as-symbolic",
                     "Save a Copy…",
                     "Ctrl+S",
-                    menu_save,
+                    Lector::save_copy,
                 ),
-                ("document-print-symbolic", "Print…", "Ctrl+P", menu_print),
+                (
+                    "document-print-symbolic",
+                    "Print…",
+                    "Ctrl+P",
+                    Lector::print_doc,
+                ),
                 (
                     "insert-text-symbolic",
                     "Add Text…",
@@ -422,6 +434,12 @@ impl Lector {
                     "Draw…",
                     "Ctrl+Shift+D",
                     Lector::toggle_draw,
+                ),
+                (
+                    "document-edit-symbolic",
+                    "Sign…",
+                    "Ctrl+Shift+S",
+                    Lector::sign,
                 ),
                 (
                     "view-list-symbolic",
@@ -446,9 +464,9 @@ impl Lector {
         menu_col.append(&menu_sep());
         menu_col.append(&menu_heading("ANNOTATIONS"));
         for (button, action) in [
-            (&highlight_item, menu_highlight as fn(&Lector)),
-            (&note_item, menu_note),
-            (&delete_annotation_item, menu_delete_annotation),
+            (&highlight_item, Lector::add_highlight as fn(&Lector)),
+            (&note_item, Lector::add_note),
+            (&delete_annotation_item, Lector::delete_targeted_annotation),
         ] {
             connect_menu_row(button, &menu_pop, &h, action);
             menu_col.append(button);
@@ -461,7 +479,7 @@ impl Lector {
             "F9",
             &menu_pop,
             &h,
-            menu_sidebar,
+            Lector::toggle_sidebar,
         ));
         menu_col.append(&cont_item);
         menu_col.append(&dual_item);
@@ -477,16 +495,26 @@ impl Lector {
                 "object-rotate-left-symbolic",
                 "Rotate left",
                 "Ctrl+L",
-                menu_rot_l as fn(&Lector),
+                (|ui| ui.rotate(-90)) as fn(&Lector),
             ),
             (
                 "object-rotate-right-symbolic",
                 "Rotate right",
                 "Ctrl+R",
-                menu_rot_r,
+                |ui| ui.rotate(90),
             ),
-            ("view-fullscreen-symbolic", "Fullscreen", "F11", menu_fs),
-            ("video-display-symbolic", "Presentation", "F5", menu_pres),
+            (
+                "view-fullscreen-symbolic",
+                "Fullscreen",
+                "F11",
+                Lector::toggle_fullscreen,
+            ),
+            (
+                "video-display-symbolic",
+                "Presentation",
+                "F5",
+                Lector::toggle_presentation,
+            ),
         ] {
             menu_col.append(&menu_row(icon, label, shortcut, &menu_pop, &h, action));
         }
@@ -499,22 +527,32 @@ impl Lector {
                     "view-refresh-symbolic",
                     "Reload",
                     "Ctrl+Shift+R",
-                    menu_reload,
+                    Lector::reload,
                 ),
                 (
                     "document-open-recent-symbolic",
                     "Reading History…",
                     "Ctrl+H",
-                    menu_history,
+                    Lector::show_reading_history,
                 ),
-                ("document-properties-symbolic", "Properties", "", menu_props),
+                (
+                    "document-properties-symbolic",
+                    "Properties",
+                    "",
+                    Lector::show_properties,
+                ),
                 (
                     "input-keyboard-symbolic",
                     "Keyboard shortcuts",
                     "",
-                    menu_keys,
+                    Lector::show_shortcuts,
                 ),
-                ("help-about-symbolic", "About Lector", "", menu_about),
+                (
+                    "help-about-symbolic",
+                    "About Lector",
+                    "",
+                    Lector::show_about,
+                ),
             ],
             &menu_pop,
             &h,
@@ -532,6 +570,7 @@ impl Lector {
                 "Fill Form…",
                 "Add Text…",
                 "Draw…",
+                "Sign…",
                 "Added Text & Drawings…",
                 "Save a Copy…",
                 "Print…",
@@ -694,7 +733,7 @@ impl Lector {
             let h = h.clone();
             move |g, dx, dy| {
                 if let (Some(ui), Some((ox, oy))) = (h.get(), g.start_point()) {
-                    if ui.draw_mode.get() {
+                    if ui.tool.get() == Tool::Draw {
                         ui.extend_ink_stroke_from_event(g.current_event(), ox + dx, oy + dy);
                     } else {
                         ui.drag_update(ox + dx, oy + dy);
@@ -706,23 +745,33 @@ impl Lector {
             let h = h.clone();
             move |g, dx, dy| {
                 if let Some(ui) = h.get() {
-                    if ui.draw_mode.get() {
-                        if let Some((x, y)) = g.start_point() {
-                            ui.extend_ink_stroke(x + dx, y + dy);
-                        }
-                        ui.finish_ink_stroke();
-                    } else if ui.text_placement.get() {
-                        if let Some((x, y)) = g.start_point() {
-                            ui.drag_text(x + dx, y + dy);
-                        }
-                        ui.release_text();
-                    } else if let Some((x, y)) = g.start_point() {
-                        ui.drag_update(x + dx, y + dy);
-                    }
+                    ui.drag_end(g.start_point().map(|(x, y)| (x + dx, y + dy)));
                 }
             }
         });
         pages_box.add_controller(drag);
+
+        // The Sign tool previews its stamp under the pointer.
+        let motion = gtk::EventControllerMotion::new();
+        motion.connect_motion({
+            let h = h.clone();
+            move |_, x, y| {
+                if let Some(ui) = h.get() {
+                    if ui.tool.get() == Tool::Sign {
+                        ui.sign_hover(x, y);
+                    }
+                }
+            }
+        });
+        motion.connect_leave({
+            let h = h.clone();
+            move |_| {
+                if let Some(ui) = h.get() {
+                    ui.set_sign_hover(None);
+                }
+            }
+        });
+        pages_box.add_controller(motion);
 
         let click = GestureClick::new();
         click.set_button(1);
@@ -882,94 +931,17 @@ impl Lector {
                 }
             }
         });
-        open_btn.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.open_dialog();
-                }
-            }
-        });
-        back_btn.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.navigate_back();
-                }
-            }
-        });
-        forward_btn.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.navigate_forward();
-                }
-            }
-        });
-        prev_btn.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.goto_page_rel(-1);
-                }
-            }
-        });
-        next_btn.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.goto_page_rel(1);
-                }
-            }
-        });
-        zoom_out_btn.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.zoom_by(1.0 / 1.15);
-                }
-            }
-        });
-        zoom_in_btn.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.zoom_by(1.15);
-                }
-            }
-        });
-        find_btn.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.show_search();
-                }
-            }
-        });
-        find_prev.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.search_step(-1);
-                }
-            }
-        });
-        find_next.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.search_step(1);
-                }
-            }
-        });
-        find_close.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.hide_search();
-                }
-            }
-        });
+        on_click(&open_btn, &h, |ui| ui.open_dialog());
+        on_click(&back_btn, &h, |ui| ui.navigate_back());
+        on_click(&forward_btn, &h, |ui| ui.navigate_forward());
+        on_click(&prev_btn, &h, |ui| ui.goto_page_rel(-1));
+        on_click(&next_btn, &h, |ui| ui.goto_page_rel(1));
+        on_click(&zoom_out_btn, &h, |ui| ui.zoom_by(1.0 / 1.15));
+        on_click(&zoom_in_btn, &h, |ui| ui.zoom_by(1.15));
+        on_click(&find_btn, &h, |ui| ui.show_search());
+        on_click(&find_prev, &h, |ui| ui.search_step(-1));
+        on_click(&find_next, &h, |ui| ui.search_step(1));
+        on_click(&find_close, &h, |ui| ui.hide_search());
         page_entry.connect_activate({
             let h = h.clone();
             move |e| {
@@ -994,7 +966,7 @@ impl Lector {
             move |e| {
                 if let Some(ui) = h.get() {
                     ui.cancel_live_search();
-                    ui.search(&e.text());
+                    ui.search_or_step(&e.text());
                 }
             }
         });
@@ -1042,23 +1014,11 @@ impl Lector {
                 }
             }
         });
-        file_reload_btn.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.hide_file_banner();
-                    ui.reload();
-                }
-            }
+        on_click(&file_reload_btn, &h, |ui| {
+            ui.hide_file_banner();
+            ui.reload();
         });
-        file_dismiss_btn.connect_clicked({
-            let h = h.clone();
-            move |_| {
-                if let Some(ui) = h.get() {
-                    ui.hide_file_banner();
-                }
-            }
-        });
+        on_click(&file_dismiss_btn, &h, |ui| ui.hide_file_banner());
         zoom_drop.connect_selected_notify({
             let h = h.clone();
             move |drop| {

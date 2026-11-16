@@ -84,9 +84,8 @@ fn ink_stroke_roundtrips_renders_and_leaves_the_original_unchanged() {
     let path = crate::doc::write_test_pdf("ink", &[""]);
     let original = std::fs::read(&path).unwrap();
     let doc = OpenDoc::open(&path, None).unwrap();
-    assert!(doc
-        .add_ink_stroke(0, &[(40.0, 40.0), (40.4, 40.1)])
-        .is_err());
+    assert!(doc.add_ink_stroke(0, &[]).is_err());
+    assert!(doc.add_ink_stroke(0, &[(f64::NAN, 40.0)]).is_err());
     assert!(doc.ink_annotations().is_empty());
     for rotation in [0, 90, 180, 270] {
         let display = [(72.0, 100.0), (160.0, 130.0), (250.0, 100.0)];
@@ -506,7 +505,11 @@ fn strokes_group_into_one_drawing_and_pop_back_out() {
         width: 2.8,
     };
     let drawing = doc
-        .add_ink_drawing(0, &[(80.0, 100.0), (120.0, 110.0), (160.0, 100.0)], style)
+        .add_ink_drawing(
+            0,
+            &[vec![(80.0, 100.0), (120.0, 110.0), (160.0, 100.0)]],
+            style,
+        )
         .unwrap();
     doc.append_ink_stroke(0, &drawing, &[(300.0, 400.0), (340.0, 420.0)])
         .unwrap();
@@ -672,5 +675,106 @@ fn text_boxes_from_other_tools_are_not_editable() {
         .expect("own text stays editable");
     assert!(crate::doc::is_plain_free_text(&annot));
     assert_eq!(doc.free_text_rects(0).len(), 1);
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Dark pixels of page 0 inside a box given in points, rendered at 4x.
+fn dark_pixels(doc: &OpenDoc, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> usize {
+    const SCALE: f64 = 4.0;
+    let mut surface = cairo::ImageSurface::create(
+        cairo::Format::ARgb32,
+        (612.0 * SCALE) as i32,
+        (792.0 * SCALE) as i32,
+    )
+    .unwrap();
+    {
+        let cr = cairo::Context::new(&surface).unwrap();
+        cr.set_source_rgb(1., 1., 1.);
+        cr.paint().unwrap();
+        cr.scale(SCALE, SCALE);
+        doc.page(0).unwrap().render(&cr);
+    }
+    let stride = surface.stride() as usize;
+    let data = surface.data().unwrap();
+    let px = |value: f64| (value * SCALE) as usize;
+    (px(y0)..px(y1))
+        .flat_map(|y| (px(x0)..px(x1)).map(move |x| y * stride + x * 4))
+        .filter(|i| (data[*i] as u16) + (data[*i + 1] as u16) + (data[*i + 2] as u16) < 300)
+        .count()
+}
+
+#[test]
+fn a_tap_is_kept_as_a_dot_that_other_viewers_draw() {
+    let path = crate::doc::write_test_pdf("ink-dot", &[""]);
+    let doc = OpenDoc::open(&path, None).unwrap();
+    // A click without a drag, and a press that only jittered.
+    doc.add_ink_stroke(0, &[(200.0, 300.0)]).unwrap();
+    doc.add_ink_stroke(0, &[(40.0, 40.0), (40.4, 40.1)])
+        .unwrap();
+    let strokes = doc.ink_document_points(0);
+    assert_eq!(strokes.len(), 2);
+    for (stroke, (x, y)) in strokes.iter().zip([(200.0, 300.0), (40.0, 40.0)]) {
+        assert!(stroke.len() >= 4, "a dot is a closed loop, not a point");
+        assert_eq!(stroke.first(), stroke.last());
+        for point in stroke {
+            let off = (point.0 - x).hypot(point.1 - y);
+            assert!(off < 1.0, "{point:?} is {off} pt from the tap");
+        }
+    }
+    let copy = path.with_extension("dot.pdf");
+    doc.save_filled_copy(&copy).unwrap();
+    let reopened = OpenDoc::open(&copy, None).unwrap();
+    let on_dot = dark_pixels(&reopened, (198.0, 298.0, 202.0, 302.0));
+    let beside = dark_pixels(&reopened, (210.0, 298.0, 214.0, 302.0));
+    assert!(
+        on_dot > 20 && beside == 0,
+        "the saved dot must render where it was tapped: on={on_dot} beside={beside}"
+    );
+    std::fs::remove_file(copy).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_stamped_signature_is_one_drawing_with_every_stroke() {
+    use glib::object::Cast;
+    use poppler::prelude::*;
+    let path = crate::doc::write_test_pdf("ink-stamp", &[""]);
+    let doc = OpenDoc::open(&path, None).unwrap();
+    let signature = crate::signature::Signature::from_pad(
+        &[
+            vec![(100.0, 60.0), (220.0, 140.0), (340.0, 60.0)],
+            vec![(380.0, 150.0), (460.0, 70.0)],
+            vec![(240.0, 30.0)],
+        ],
+        560.0,
+    )
+    .unwrap();
+    let strokes = signature.placed((300.0, 500.0), 1.0);
+    let drawing = doc
+        .add_ink_drawing(0, &strokes, crate::doc::InkStyle::default())
+        .unwrap();
+    assert_eq!(doc.ink_annotations().len(), 1);
+    let stored = doc.ink_document_strokes(0);
+    assert_eq!(stored.len(), 3, "two lines and the dot");
+    let area = drawing.rectangle();
+    for (_, points) in &stored {
+        for (x, y) in points {
+            let pdf_y = 792.0 - y;
+            assert!(
+                *x >= area.x1() && *x <= area.x2() && pdf_y >= area.y1() && pdf_y <= area.y2(),
+                "({x}, {pdf_y}) outside {area:?}"
+            );
+            assert!(
+                (x - 300.0).abs() <= signature.width / 2.0 + 1.0
+                    && (y - 500.0).abs() <= signature.height / 2.0 + 1.0,
+                "({x}, {y}) is outside the stamp centred on (300, 500)"
+            );
+        }
+    }
+    assert!(doc
+        .add_ink_drawing(0, &[], crate::doc::InkStyle::default())
+        .is_err());
+    doc.remove_ink(0, drawing.upcast_ref()).unwrap();
+    assert!(doc.ink_annotations().is_empty());
     std::fs::remove_file(path).unwrap();
 }

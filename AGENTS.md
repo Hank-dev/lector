@@ -13,6 +13,7 @@ Cairo for drawing, and Rust 2021 edition.
 - `src/view.rs` — page geometry, rendering, selection, search highlighting, and thumbnails.
 - `src/doc.rs` — Poppler document access, metadata, outline extraction, and PDF fixtures for tests.
 - `src/session.rs` — persistent reading state and concurrent session-file merging.
+- `src/signature.rs` — the saved handwritten signature and its placement geometry.
 - `src/persist.rs` — XDG config paths and atomic private file writes.
 - `src/theme.rs` — Omarchy theme loading and generated GTK CSS.
 - `share/` — desktop entry and SVG icon.

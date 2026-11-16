@@ -1,6 +1,17 @@
 use super::*;
 use crate::doc::{FreeTextSpec, InkStyle};
 
+/// The editing tool that owns pointer and key input on the pages. Only one
+/// is active: starting a tool leaves the previous one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Tool {
+    #[default]
+    None,
+    Draw,
+    Text,
+    Sign,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PenColor {
     Black,
@@ -119,6 +130,11 @@ pub(crate) enum EditUndo {
         page: i32,
         annot: poppler::AnnotInk,
     },
+    /// A drawing placed whole, such as a stamped signature.
+    Drawing {
+        page: i32,
+        annot: poppler::AnnotInk,
+    },
     Text {
         page: i32,
         added: Option<FreeTextSpec>,
@@ -126,7 +142,7 @@ pub(crate) enum EditUndo {
     },
 }
 
-/// Bar under the toolbar while drawing or adding text.
+/// Bar under the toolbar while drawing, adding text or signing.
 pub(crate) struct EditBar {
     pub(crate) revealer: Revealer,
     pub(crate) title: Label,
@@ -138,6 +154,7 @@ pub(crate) struct EditBar {
     pub(crate) size_label: Label,
     pub(crate) smaller: Button,
     pub(crate) larger: Button,
+    pub(crate) new_signature: Button,
     pub(crate) undo: Button,
     pub(crate) done: Button,
 }
@@ -194,17 +211,22 @@ impl EditBar {
         let sizes_box = GtkBox::new(Orientation::Horizontal, 2);
         let smaller = Button::with_label("A−");
         smaller.add_css_class("flat");
-        smaller.set_tooltip_text(Some("Smaller text"));
+        smaller.set_tooltip_text(Some("Smaller"));
         let size_label = Label::new(None);
         size_label.set_width_chars(5);
         let larger = Button::with_label("A+");
         larger.add_css_class("flat");
-        larger.set_tooltip_text(Some("Larger text"));
+        larger.set_tooltip_text(Some("Larger"));
         bar_button(&smaller);
         bar_button(&larger);
         sizes_box.append(&smaller);
         sizes_box.append(&size_label);
         sizes_box.append(&larger);
+
+        let new_signature = Button::with_label("New Signature…");
+        new_signature.add_css_class("flat");
+        new_signature.set_tooltip_text(Some("Draw another signature"));
+        bar_button(&new_signature);
 
         let undo = Button::from_icon_name("edit-undo-symbolic");
         undo.add_css_class("flat");
@@ -221,6 +243,7 @@ impl EditBar {
         row.append(&colors_box);
         row.append(&widths_box);
         row.append(&sizes_box);
+        row.append(&new_signature);
         row.append(&undo);
         row.append(&done);
         let revealer = Revealer::new();
@@ -236,6 +259,7 @@ impl EditBar {
             size_label,
             smaller,
             larger,
+            new_signature,
             undo,
             done,
         }
@@ -276,10 +300,20 @@ impl Lector {
             let h = Handle(self.me.borrow().clone());
             button.connect_clicked(move |_| {
                 if let Some(ui) = h.get() {
-                    ui.step_text_size(larger);
+                    if ui.tool.get() == Tool::Sign {
+                        ui.step_sign_scale(larger);
+                    } else {
+                        ui.step_text_size(larger);
+                    }
                 }
             });
         }
+        let h = Handle(self.me.borrow().clone());
+        bar.new_signature.connect_clicked(move |_| {
+            if let Some(ui) = h.get() {
+                ui.signature_dialog(None).present();
+            }
+        });
         let h = Handle(self.me.borrow().clone());
         bar.undo.connect_clicked(move |_| {
             if let Some(ui) = h.get() {
@@ -296,23 +330,31 @@ impl Lector {
 
     pub(crate) fn sync_edit_bar(&self) {
         let bar = &self.edit_bar;
-        let drawing = self.draw_mode.get();
-        let texting = self.text_placement.get();
-        bar.revealer.set_reveal_child(drawing || texting);
-        if !(drawing || texting) {
-            return;
-        }
+        let tool = self.tool.get();
+        bar.revealer.set_reveal_child(tool != Tool::None);
         let drafting = self.text_draft.borrow().is_some();
+        let (title, hint) = match tool {
+            Tool::None => return,
+            Tool::Draw => (
+                "Draw",
+                "Drag to write, click for a dot. Strokes on a page form one drawing.",
+            ),
+            Tool::Text if drafting => (
+                "Add Text",
+                "Enter adds · Shift+Enter new line · drag the box to move",
+            ),
+            Tool::Text => (
+                "Add Text",
+                "Click to type · click added text to edit, drag it to move",
+            ),
+            Tool::Sign => (
+                "Sign",
+                "Click where the signature goes · + / − resize · Esc when done",
+            ),
+        };
         let pen = self.pen.get();
-        bar.title
-            .set_text(if drawing { "Draw" } else { "Add Text" });
-        bar.hint.set_text(if drawing {
-            "Drag to write. Strokes on a page form one drawing."
-        } else if drafting {
-            "Enter adds · Shift+Enter new line · drag the box to move"
-        } else {
-            "Click to type · click added text to edit, drag it to move"
-        });
+        bar.title.set_text(title);
+        bar.hint.set_text(hint);
         for (color, button) in &bar.colors {
             if *color == pen.color && !button.is_active() {
                 button.set_active(true);
@@ -323,15 +365,22 @@ impl Lector {
                 button.set_active(true);
             }
         }
-        bar.widths_box.set_visible(drawing);
-        bar.sizes_box.set_visible(texting);
-        let size = self
-            .text_draft
-            .borrow()
-            .as_ref()
-            .map(|draft| draft.size)
-            .unwrap_or(pen.text_size);
-        bar.size_label.set_text(&format!("{} pt", size.round()));
+        bar.widths_box.set_visible(tool != Tool::Text);
+        bar.sizes_box.set_visible(tool != Tool::Draw);
+        bar.new_signature.set_visible(tool == Tool::Sign);
+        let size = if tool == Tool::Sign {
+            let scale = self.sign.borrow().as_ref().map_or(1.0, |sign| sign.scale);
+            format!("{}%", (scale * 100.0).round())
+        } else {
+            let size = self
+                .text_draft
+                .borrow()
+                .as_ref()
+                .map(|draft| draft.size)
+                .unwrap_or(pen.text_size);
+            format!("{} pt", size.round())
+        };
+        bar.size_label.set_text(&size);
         bar.undo
             .set_sensitive(drafting || !self.edit_undo.borrow().is_empty());
     }
@@ -364,14 +413,46 @@ impl Lector {
         self.update_chrome();
     }
 
-    /// Esc / Done: keep what was written and leave the current tool.
+    /// Makes `tool` the active one, leaving any other and keeping what it
+    /// wrote. False without a document.
+    pub(crate) fn start_tool(&self, tool: Tool) -> bool {
+        if self.inner.borrow().view.doc.is_none() {
+            return false;
+        }
+        self.finish_edit_mode();
+        self.inner.borrow_mut().view.selection = None;
+        self.tool.set(tool);
+        self.pages_box.set_cursor_from_name(Some("crosshair"));
+        self.pages_box.grab_focus();
+        self.queue_pages_draw();
+        self.update_chrome();
+        true
+    }
+
+    /// Starts `tool`, or leaves it when it is the active one.
+    pub(crate) fn toggle_tool(&self, tool: Tool) {
+        if self.tool.get() == tool {
+            self.finish_edit_mode();
+        } else {
+            self.start_tool(tool);
+        }
+    }
+
+    /// Esc / Done: keep what was written and leave the current tool. Each
+    /// Draw session starts new drawings, so stroke grouping ends here too.
     pub(crate) fn finish_edit_mode(&self) {
-        if self.draw_mode.get() {
-            self.cancel_draw();
+        self.commit_text_draft();
+        self.text_press.borrow_mut().take();
+        self.ink_stroke.borrow_mut().take();
+        self.ink_groups.borrow_mut().clear();
+        self.sign.borrow_mut().take();
+        if self.tool.replace(Tool::None) == Tool::None {
+            return;
         }
-        if self.text_placement.get() {
-            self.cancel_text_placement();
-        }
+        self.pages_box.set_cursor_from_name(None);
+        self.release_rasters();
+        self.queue_pages_draw();
+        self.update_chrome();
     }
 
     pub(crate) fn push_undo(&self, step: EditUndo) {
@@ -394,7 +475,9 @@ impl Lector {
             return;
         };
         let page = match &step {
-            EditUndo::Stroke { page, .. } | EditUndo::Text { page, .. } => *page,
+            EditUndo::Stroke { page, .. }
+            | EditUndo::Drawing { page, .. }
+            | EditUndo::Text { page, .. } => *page,
         };
         let result = {
             let st = self.inner.borrow();
@@ -411,6 +494,7 @@ impl Lector {
                         }
                     })
                 }
+                EditUndo::Drawing { page, annot } => doc.remove_ink(*page, annot.upcast_ref()),
                 EditUndo::Text {
                     page,
                     added,

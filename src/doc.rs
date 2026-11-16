@@ -80,8 +80,6 @@ struct MarkupCache {
 
 pub struct OpenDoc {
     pub path: PathBuf,
-    #[allow(dead_code)]
-    pub uri: String,
     pub document: Document,
     pub n_pages: i32,
     pub sizes: Vec<PageSize>,
@@ -153,6 +151,8 @@ pub const INK_MAX_WIDTH: f64 = 3.0;
 pub const INK_BLACK: (f64, f64, f64) = (0.10, 0.10, 0.10);
 pub const FREE_TEXT_SIZE: f64 = 12.0;
 const INK_MIN_LENGTH: f64 = 2.0;
+/// Radius of the loop a tap is stored as; stroked, it prints as a dot.
+const INK_DOT_RADIUS: f64 = 0.45;
 const INK_MIN_SPACING: f64 = 0.6;
 const INK_SAMPLE_STEP: f64 = 0.8;
 const INK_MAX_POINTS: usize = 2000;
@@ -280,6 +280,20 @@ pub fn smooth_ink_stroke(points: &[(f64, f64)]) -> Option<Vec<(f64, f64)>> {
         }
     }
     Some(smooth)
+}
+
+/// A tap of the pen: a closed loop small enough that any viewer strokes it
+/// solid, so "i", "j" and the periods of a date can be written.
+fn ink_dot((x, y): (f64, f64)) -> Vec<(f64, f64)> {
+    (0..=6)
+        .map(|corner| {
+            let angle = std::f64::consts::FRAC_PI_3 * corner as f64;
+            (
+                x + INK_DOT_RADIUS * angle.cos(),
+                y + INK_DOT_RADIUS * angle.sin(),
+            )
+        })
+        .collect()
 }
 
 fn polyline_length(points: &[(f64, f64)]) -> f64 {
@@ -734,17 +748,22 @@ impl OpenDoc {
     }
 
     /// Smooths a top-origin stroke and converts it to clamped PDF coordinates.
+    /// A stroke too short to be a line is a tap and becomes a dot.
     fn ink_pdf_stroke(&self, index: i32, points: &[(f64, f64)]) -> Result<Vec<(f64, f64)>, String> {
-        let points = smooth_ink_stroke(points).ok_or("Stroke is too short")?;
+        let points = match smooth_ink_stroke(points) {
+            Some(points) => points,
+            None => ink_dot(
+                *points
+                    .iter()
+                    .find(|(x, y)| x.is_finite() && y.is_finite())
+                    .ok_or("Stroke is empty")?,
+            ),
+        };
         let (width, height) = self.size(index, 0);
-        let pdf_points = points
+        Ok(points
             .iter()
             .map(|(x, y)| (x.clamp(0.0, width), height - y.clamp(0.0, height)))
-            .collect::<Vec<_>>();
-        if polyline_length(&pdf_points) < INK_MIN_LENGTH {
-            return Err("Stroke is too short".into());
-        }
-        Ok(pdf_points)
+            .collect())
     }
 
     /// Writes all strokes. Poppler then sets the Rect to the ink bounds
@@ -756,21 +775,28 @@ impl OpenDoc {
 
     #[cfg(test)]
     pub fn add_ink_stroke(&self, index: i32, points: &[(f64, f64)]) -> Result<(), String> {
-        self.add_ink_drawing(index, points, InkStyle::default())
+        self.add_ink_drawing(index, &[points.to_vec()], InkStyle::default())
             .map(|_| ())
     }
 
-    /// Starts a new drawing (one ink annotation) with its first stroke.
+    /// Starts a new drawing (one ink annotation) from its first strokes: one
+    /// from the pen, or all of a stamped signature.
     pub fn add_ink_drawing(
         &self,
         index: i32,
-        points: &[(f64, f64)],
+        strokes: &[Vec<(f64, f64)>],
         style: InkStyle,
     ) -> Result<poppler::AnnotInk, String> {
         use poppler::prelude::*;
-        let stroke = self.ink_pdf_stroke(index, points)?;
+        let strokes = strokes
+            .iter()
+            .map(|points| self.ink_pdf_stroke(index, points))
+            .collect::<Result<Vec<_>, _>>()?;
+        if strokes.is_empty() {
+            return Err("Nothing to draw".into());
+        }
         let page = self.page(index).ok_or("Page not found")?;
-        let (min_x, max_x, min_y, max_y) = bounds(&stroke);
+        let (min_x, max_x, min_y, max_y) = bounds(strokes.iter().flatten());
         let annotation =
             poppler::AnnotInk::new(&self.document, &pdf_rect(min_x, min_y, max_x, max_y));
         annotation.set_color(Some(&poppler_color(style.rgb)));
@@ -778,7 +804,7 @@ impl OpenDoc {
         annotation.set_opacity(1.0);
         annotation.set_flags(poppler::AnnotFlag::PRINT);
         page.add_annot(&annotation);
-        Self::set_ink_paths(&annotation, &[stroke]);
+        Self::set_ink_paths(&annotation, &strokes);
         self.markup_changed(index);
         Ok(annotation)
     }
@@ -830,8 +856,7 @@ impl OpenDoc {
 
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, OpenError> {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let uri = path_uri(&path);
-        Self::from_uri_path(uri, path, password)
+        Self::from_uri_path(&path_uri(&path), path, password)
     }
 
     pub fn open_uri(uri: &str, password: Option<&str>) -> Result<Self, OpenError> {
@@ -839,15 +864,11 @@ impl OpenDoc {
             .ok()
             .map(|(p, _)| p)
             .unwrap_or_else(|| PathBuf::from(uri));
-        Self::from_uri_path(uri.to_string(), path, password)
+        Self::from_uri_path(uri, path, password)
     }
 
-    fn from_uri_path(
-        uri: String,
-        path: PathBuf,
-        password: Option<&str>,
-    ) -> Result<Self, OpenError> {
-        let document = Document::from_file(&uri, password).map_err(|e| {
+    fn from_uri_path(uri: &str, path: PathBuf, password: Option<&str>) -> Result<Self, OpenError> {
+        let document = Document::from_file(uri, password).map_err(|e| {
             if e.matches(poppler::Error::Encrypted) {
                 OpenError::Encrypted
             } else {
@@ -887,7 +908,6 @@ impl OpenDoc {
 
         Ok(Self {
             path,
-            uri,
             n_pages,
             sizes,
             labels,

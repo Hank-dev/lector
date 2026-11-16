@@ -45,6 +45,20 @@ impl Lector {
         }
     }
 
+    /// Enter in the find bar: the next hit of the query already searched,
+    /// otherwise a new search.
+    pub(crate) fn search_or_step(&self, query: &str) {
+        let searched = {
+            let st = self.inner.borrow();
+            !st.search.hits.is_empty() && st.search.query == query.trim()
+        };
+        if searched {
+            self.search_step(1);
+        } else {
+            self.search(query);
+        }
+    }
+
     pub(crate) fn continue_search(&self, gen: u64, job: SearchJob) {
         let h = Handle(self.me.borrow().clone());
         glib::idle_add_local_once(move || {
@@ -88,7 +102,7 @@ impl Lector {
                     drop(st);
                     ui.search_info.set_text(&format!("{} of {}", i + 1, n_hits));
                     ui.sync_search_results();
-                    ui.queue_pages_draw();
+                    ui.queue_page_draw(page);
                 }
             }
             if job.remaining > 0 {
@@ -156,17 +170,7 @@ impl Lector {
             let mut st = self.inner.borrow_mut();
             let n = st.view.doc.as_ref().map(|doc| doc.n_pages).unwrap_or(1);
             st.view.page = page.clamp(0, (n - 1).max(0));
-            let remember = st.view.doc.as_ref().map(|doc| {
-                (
-                    doc.path.clone(),
-                    st.view.page,
-                    st.view.zoom,
-                    st.view.rotation,
-                )
-            });
-            if let Some((path, page, zoom, rotation)) = remember {
-                remember_document_state(&mut st.session, &path, page, zoom, rotation);
-            }
+            st.remember_view();
         }
         self.update_chrome();
         if self.inner.borrow().view.layout_mode != LayoutMode::Continuous {
@@ -246,24 +250,33 @@ impl Lector {
 
     /// Adds rows for hits found since the last call and selects the current
     /// one. Rows are only appended, and each page's text is read once per
-    /// search, so a long search stays linear in its number of hits.
+    /// search, so a long search stays linear in its number of hits. At most
+    /// [`SEARCH_RESULT_ROWS`] hits are listed, followed by one row saying so.
     pub(crate) fn sync_search_results(&self) {
         let n_hits = self.inner.borrow().search.hits.len();
         if n_hits == 0 {
             self.clear_search_results();
             return;
         }
-        let mut shown = self
+        let listable = n_hits.min(SEARCH_RESULT_ROWS);
+        let capped = self
             .search_results
-            .last_child()
-            .and_then(|row| {
-                row.widget_name()
-                    .trim_start_matches('s')
-                    .parse::<usize>()
-                    .ok()
-            })
-            .map_or(0, |last| last + 1);
-        if shown > n_hits {
+            .row_at_index(SEARCH_RESULT_ROWS as i32)
+            .is_some();
+        let mut shown = if capped {
+            SEARCH_RESULT_ROWS
+        } else {
+            self.search_results
+                .last_child()
+                .and_then(|row| {
+                    row.widget_name()
+                        .trim_start_matches('s')
+                        .parse::<usize>()
+                        .ok()
+                })
+                .map_or(0, |last| last + 1)
+        };
+        if shown > listable {
             // Rows of an older result set.
             self.clear_search_results();
             shown = 0;
@@ -275,7 +288,7 @@ impl Lector {
             let search = &mut st.search;
             let query = search.query.clone();
             let case_sensitive = search.options.case_sensitive;
-            let rows = (shown..n_hits)
+            let rows = (shown..listable)
                 .map(|index| {
                     let page = search.hits[index].0;
                     let snippet = search
@@ -297,17 +310,33 @@ impl Lector {
             (rows, search.idx)
         };
         self.ignore_search_results.set(true);
-        for (index, caption) in rows {
-            let label = Label::new(Some(&caption));
+        let append = |name: &str, caption: &str| {
+            let label = Label::new(Some(caption));
             label.set_xalign(0.0);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_hexpand(true);
             let row = gtk::ListBoxRow::new();
-            row.set_widget_name(&format!("s{index}"));
+            row.set_widget_name(name);
             row.set_child(Some(&label));
             self.search_results.append(&row);
+            row
+        };
+        for (index, caption) in rows {
+            append(&format!("s{index}"), &caption);
         }
-        if let Some(row) = selected.and_then(|index| self.search_results.row_at_index(index as i32))
+        if n_hits > SEARCH_RESULT_ROWS && !capped {
+            let more = append(
+                "more",
+                "More matches follow. Step through them with Enter or Ctrl+G.",
+            );
+            more.add_css_class("dim-label");
+            more.set_activatable(false);
+            more.set_selectable(false);
+        }
+        // Past the listed hits the selection stays on the last one stepped to.
+        if let Some(row) = selected
+            .filter(|index| *index < SEARCH_RESULT_ROWS)
+            .and_then(|index| self.search_results.row_at_index(index as i32))
         {
             self.search_results.select_row(Some(&row));
         }

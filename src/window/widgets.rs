@@ -137,6 +137,16 @@ pub(crate) fn bare_menu_row(icon: &str, label: &str, shortcut: &str) -> Button {
     b
 }
 
+/// Runs `f` on the window when `button` is clicked.
+pub(crate) fn on_click(button: &Button, h: &Handle, f: impl Fn(&Lector) + 'static) {
+    let h = h.clone();
+    button.connect_clicked(move |_| {
+        if let Some(ui) = h.get() {
+            f(&ui);
+        }
+    });
+}
+
 pub(crate) fn connect_menu_row(button: &Button, pop: &Popover, h: &Handle, f: fn(&Lector)) {
     let pop = pop.clone();
     let h = h.clone();
@@ -174,55 +184,6 @@ pub(crate) fn append_menu_section(
     for (icon, label, shortcut, f) in items {
         col.append(&menu_row(icon, label, shortcut, pop, h, *f));
     }
-}
-
-pub(crate) fn menu_open(ui: &Lector) {
-    ui.open_dialog();
-}
-pub(crate) fn menu_save(ui: &Lector) {
-    ui.save_copy();
-}
-pub(crate) fn menu_print(ui: &Lector) {
-    ui.print_doc();
-}
-pub(crate) fn menu_sidebar(ui: &Lector) {
-    ui.toggle_sidebar();
-}
-pub(crate) fn menu_rot_l(ui: &Lector) {
-    ui.rotate(-90);
-}
-pub(crate) fn menu_rot_r(ui: &Lector) {
-    ui.rotate(90);
-}
-pub(crate) fn menu_fs(ui: &Lector) {
-    ui.toggle_fullscreen();
-}
-pub(crate) fn menu_pres(ui: &Lector) {
-    ui.toggle_presentation();
-}
-pub(crate) fn menu_reload(ui: &Lector) {
-    ui.reload();
-}
-pub(crate) fn menu_highlight(ui: &Lector) {
-    ui.add_highlight();
-}
-pub(crate) fn menu_note(ui: &Lector) {
-    ui.add_note();
-}
-pub(crate) fn menu_delete_annotation(ui: &Lector) {
-    ui.delete_targeted_annotation();
-}
-pub(crate) fn menu_history(ui: &Lector) {
-    ui.show_reading_history();
-}
-pub(crate) fn menu_props(ui: &Lector) {
-    ui.show_properties();
-}
-pub(crate) fn menu_keys(ui: &Lector) {
-    ui.show_shortcuts();
-}
-pub(crate) fn menu_about(ui: &Lector) {
-    ui.show_about();
 }
 
 pub(crate) fn surface_texture(surf: &cairo::ImageSurface) -> Option<gdk::MemoryTexture> {

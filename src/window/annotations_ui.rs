@@ -2,13 +2,11 @@ use super::*;
 
 impl Lector {
     pub(crate) fn drag_begin(&self, x: f64, y: f64) {
-        if self.draw_mode.get() {
-            self.begin_ink_stroke(x, y);
-            return;
-        }
-        if self.text_placement.get() {
-            self.place_text_caret(x, y);
-            return;
+        match self.tool.get() {
+            Tool::Draw => return self.begin_ink_stroke(x, y),
+            Tool::Text => return self.place_text_caret(x, y),
+            Tool::Sign => return self.sign_hover(x, y),
+            Tool::None => {}
         }
         let hit = self.hit_at(x, y);
         {
@@ -23,31 +21,44 @@ impl Lector {
         self.update_annotation_actions();
     }
 
+    /// The primary button was released, at `at` when the gesture knows where.
+    pub(crate) fn drag_end(&self, at: Option<(f64, f64)>) {
+        if let Some((x, y)) = at {
+            self.drag_update(x, y);
+        }
+        match self.tool.get() {
+            Tool::Draw => self.finish_ink_stroke(),
+            Tool::Text => self.release_text(),
+            Tool::Sign => self.place_signature(),
+            Tool::None => {}
+        }
+    }
+
     pub(crate) fn drag_update(&self, x: f64, y: f64) {
-        if self.draw_mode.get() {
-            self.extend_ink_stroke(x, y);
-            return;
+        match self.tool.get() {
+            Tool::Draw => return self.extend_ink_stroke(x, y),
+            Tool::Text => return self.drag_text(x, y),
+            Tool::Sign => return self.sign_hover(x, y),
+            Tool::None => {}
         }
-        if self.text_placement.get() {
-            self.drag_text(x, y);
-            return;
-        }
-        {
+        let page = {
             let hit = self.hit_at(x, y);
-            let st = &mut *self.inner.borrow_mut();
+            let mut st = self.inner.borrow_mut();
             let Some(sel) = st.view.selection.as_mut() else {
                 return;
             };
-            if let Some((page, px, py)) = hit {
-                if page == sel.page {
+            match hit {
+                Some((page, px, py)) if page == sel.page => {
                     sel.x2 = px;
                     sel.y2 = py;
+                    page
                 }
+                _ => return,
             }
-        }
+        };
         // The annotation menu rows refresh when the menu opens; reading the
         // page's text for them on every pointer motion makes selection lag.
-        self.queue_pages_draw();
+        self.queue_page_draw(page);
     }
 
     pub(crate) fn copy_selection(&self) {
@@ -62,12 +73,14 @@ impl Lector {
         }
     }
 
-    pub(crate) fn selected_annotation_region(&self) -> Option<(PathBuf, i32, DocumentRect)> {
-        let (path, page, rects) = self.selected_annotation_rects()?;
-        Some((path, page, union_rects(&rects)?))
+    /// Page and bounds of the selected text.
+    pub(crate) fn selected_annotation_region(&self) -> Option<(i32, DocumentRect)> {
+        let (page, rects) = self.selected_annotation_rects()?;
+        Some((page, union_rects(&rects)?))
     }
 
-    pub(crate) fn selected_annotation_rects(&self) -> Option<(PathBuf, i32, Vec<DocumentRect>)> {
+    /// Page and one rectangle per line of the selected text.
+    pub(crate) fn selected_annotation_rects(&self) -> Option<(i32, Vec<DocumentRect>)> {
         let st = self.inner.borrow();
         let doc = st.view.doc.as_ref()?;
         let selection = st.view.selection?;
@@ -76,7 +89,7 @@ impl Lector {
         if rects.is_empty() {
             return None;
         }
-        Some((doc.path.clone(), selection.page, rects))
+        Some((selection.page, rects))
     }
 
     pub(crate) fn update_annotation_actions(&self) {
@@ -93,10 +106,7 @@ impl Lector {
     }
 
     /// The annotation Delete acts on, given the selected region.
-    fn annotation_to_delete_in(
-        &self,
-        selected: Option<(PathBuf, i32, DocumentRect)>,
-    ) -> Option<String> {
+    fn annotation_to_delete_in(&self, selected: Option<(i32, DocumentRect)>) -> Option<String> {
         let st = self.inner.borrow();
         let doc = st.view.doc.as_ref()?;
         let annotations = st.annotations.as_ref()?.for_document(&doc.path);
@@ -105,7 +115,7 @@ impl Lector {
                 return Some(id.clone());
             }
         }
-        let (_, page, rect) = selected?;
+        let (page, rect) = selected?;
         annotations
             .iter()
             .rev()
@@ -127,43 +137,76 @@ impl Lector {
     }
 
     pub(crate) fn create_annotation(&self, kind: AnnotationKind) {
-        let Some((path, page, rects)) = self.selected_annotation_rects() else {
+        let Some((page, rects)) = self.selected_annotation_rects() else {
             return;
         };
         let annotation = match &kind {
             AnnotationKind::Note { .. } => {
-                let Some(rect) = union_rects(&rects) else {
-                    return;
-                };
-                new_annotation(page, rect, kind)
+                union_rects(&rects).map(|rect| new_annotation(page, rect, kind))
             }
-            AnnotationKind::Highlight => {
-                let Some(annotation) = new_annotation_from_rects(page, rects, kind) else {
-                    return;
-                };
-                annotation
-            }
+            AnnotationKind::Highlight => new_annotation_from_rects(page, rects, kind),
         };
+        if let Some(annotation) = annotation {
+            self.upsert_annotation(annotation);
+        }
+    }
+
+    /// Saves the store after `change` and adopts it, so the store in memory
+    /// only changes when the file did. `change` returns false when it left
+    /// nothing to save. False when the change could not be saved.
+    fn commit_annotations(
+        &self,
+        failure: &str,
+        change: impl FnOnce(&mut AnnotationStore, &Path) -> bool,
+    ) -> bool {
         let result = {
             let st = self.inner.borrow();
-            st.annotations.as_ref().map(|store| {
-                let mut candidate = store.clone();
-                candidate.add(&path, annotation.clone());
-                candidate.save().map(|_| candidate)
-            })
+            let Some(doc) = st.view.doc.as_ref() else {
+                return false;
+            };
+            st.annotations
+                .as_ref()
+                .map(|store| -> Result<AnnotationStore, String> {
+                    let mut candidate = store.clone();
+                    if change(&mut candidate, &doc.path) {
+                        candidate.save()?;
+                    }
+                    Ok(candidate)
+                })
         };
         match result {
             Some(Ok(candidate)) => {
-                let mut st = self.inner.borrow_mut();
-                st.annotations = Some(candidate);
-                st.pane.targeted_annotation = Some(annotation.id);
-                drop(st);
-                self.queue_pages_draw();
-                self.update_annotation_actions();
-                self.rebuild_marks();
+                self.inner.borrow_mut().annotations = Some(candidate);
+                true
             }
-            Some(Err(error)) => self.alert("Could not save annotation", &error),
-            None => self.alert("Annotations unavailable", &self.annotation_store_error()),
+            Some(Err(error)) => {
+                self.alert(failure, &error);
+                false
+            }
+            None => {
+                self.alert("Annotations unavailable", &self.annotation_store_error());
+                false
+            }
+        }
+    }
+
+    /// Repaints and relists the marks after the store or the target changed.
+    fn annotations_changed(&self) {
+        self.queue_pages_draw();
+        self.update_annotation_actions();
+        self.rebuild_marks();
+    }
+
+    /// Adds `annotation`, or replaces the one with its id, and targets it.
+    pub(crate) fn upsert_annotation(&self, annotation: Annotation) {
+        let id = annotation.id.clone();
+        let saved = self.commit_annotations("Could not save annotation", |store, path| {
+            store.add(path, annotation);
+            true
+        });
+        if saved {
+            self.inner.borrow_mut().pane.targeted_annotation = Some(id);
+            self.annotations_changed();
         }
     }
 
@@ -179,49 +222,74 @@ impl Lector {
             self.alert("Annotations unavailable", &self.annotation_store_error());
             return;
         }
+        self.note_dialog("Add Note", "Add Note", "", |ui, text| {
+            ui.create_annotation(AnnotationKind::Note { text });
+        });
+    }
+
+    pub(crate) fn edit_note(&self, annotation: &Annotation) {
+        let AnnotationKind::Note { text } = &annotation.kind else {
+            return;
+        };
+        let annotation = annotation.clone();
+        self.note_dialog("Edit Note", "Save", text, move |ui, text| {
+            let mut updated = annotation.clone();
+            updated.kind = AnnotationKind::Note { text };
+            ui.upsert_annotation(updated);
+        });
+    }
+
+    /// Asks for a note's text; `save` receives it trimmed and never empty.
+    fn note_dialog(
+        &self,
+        title: &str,
+        accept: &str,
+        initial: &str,
+        save: impl Fn(&Lector, String) + 'static,
+    ) {
         let text = gtk::TextView::new();
         text.set_wrap_mode(gtk::WrapMode::WordChar);
         text.set_size_request(420, 130);
         text.set_tooltip_text(Some("Text attached to the selected PDF region"));
-        let save = Button::with_label("Add Note");
-        save.add_css_class("suggested-action");
-        save.set_sensitive(false);
+        text.buffer().set_text(initial);
+        let accept = Button::with_label(accept);
+        accept.add_css_class("suggested-action");
+        accept.set_sensitive(!initial.trim().is_empty());
         let cancel = Button::with_label("Cancel");
         let actions = GtkBox::new(Orientation::Horizontal, 8);
         actions.set_halign(gtk::Align::End);
         actions.append(&cancel);
-        actions.append(&save);
+        actions.append(&accept);
         let body = GtkBox::new(Orientation::Vertical, 10);
         body.append(&text);
         body.append(&actions);
-        let dialog = self.themed_dialog("Add Note", &body);
+        let dialog = self.themed_dialog(title, &body);
+        let note = |buffer: &gtk::TextBuffer| {
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                .trim()
+                .to_string()
+        };
         text.buffer().connect_changed({
-            let save = save.clone();
-            move |buffer| {
-                let value = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-                save.set_sensitive(!value.trim().is_empty());
-            }
+            let accept = accept.clone();
+            move |buffer| accept.set_sensitive(!note(buffer).is_empty())
         });
         cancel.connect_clicked({
             let dialog = dialog.clone();
             move |_| dialog.close()
         });
-        save.connect_clicked({
+        accept.connect_clicked({
             let dialog = dialog.clone();
             let text = text.clone();
             let h = Handle(self.me.borrow().clone());
             move |_| {
-                let buffer = text.buffer();
-                let value = buffer
-                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                    .trim()
-                    .to_string();
+                let value = note(&text.buffer());
                 if value.is_empty() {
                     return;
                 }
                 dialog.close();
                 if let Some(ui) = h.get() {
-                    ui.create_annotation(AnnotationKind::Note { text: value });
+                    save(&ui, value);
                 }
             }
         });
@@ -233,37 +301,16 @@ impl Lector {
         let Some(id) = self.annotation_to_delete() else {
             return;
         };
-        let path = {
-            let st = self.inner.borrow();
-            let Some(doc) = st.view.doc.as_ref() else {
-                return;
-            };
-            doc.path.clone()
-        };
-        let result = {
-            let st = self.inner.borrow();
-            st.annotations.as_ref().map(|store| {
-                let mut candidate = store.clone();
-                if !candidate.remove(&path, &id) {
-                    return Ok(candidate);
-                }
-                candidate.save().map(|_| candidate)
-            })
-        };
-        match result {
-            Some(Ok(candidate)) => {
-                let mut st = self.inner.borrow_mut();
-                st.annotations = Some(candidate);
-                if st.pane.targeted_annotation.as_deref() == Some(id.as_str()) {
-                    st.pane.targeted_annotation = None;
-                }
-                drop(st);
-                self.queue_pages_draw();
-                self.update_annotation_actions();
-                self.rebuild_marks();
+        let saved = self.commit_annotations("Could not delete annotation", |store, path| {
+            store.remove(path, &id)
+        });
+        if saved {
+            let mut st = self.inner.borrow_mut();
+            if st.pane.targeted_annotation.as_deref() == Some(id.as_str()) {
+                st.pane.targeted_annotation = None;
             }
-            Some(Err(error)) => self.alert("Could not delete annotation", &error),
-            None => self.alert("Annotations unavailable", &self.annotation_store_error()),
+            drop(st);
+            self.annotations_changed();
         }
     }
 
@@ -309,7 +356,7 @@ impl Lector {
     /// the first click of a double-click followed a link.
     pub(crate) fn click_released(&self, n: i32, x: f64, y: f64, first_was_link: &Cell<bool>) {
         // Edit tools own every click, double-clicks included.
-        if self.draw_mode.get() || self.text_placement.get() {
+        if self.tool.get() != Tool::None {
             first_was_link.set(false);
             return;
         }
@@ -354,95 +401,6 @@ impl Lector {
         self.update_annotation_actions();
         self.edit_note(&annotation);
         true
-    }
-
-    pub(crate) fn edit_note(&self, annotation: &Annotation) {
-        let AnnotationKind::Note { text } = &annotation.kind else {
-            return;
-        };
-        let text_view = gtk::TextView::new();
-        text_view.set_wrap_mode(gtk::WrapMode::WordChar);
-        text_view.set_size_request(420, 130);
-        text_view.set_tooltip_text(Some("Text attached to the selected PDF region"));
-        text_view.buffer().set_text(text);
-        let save = Button::with_label("Save");
-        save.add_css_class("suggested-action");
-        save.set_sensitive(!text.trim().is_empty());
-        let cancel = Button::with_label("Cancel");
-        let actions = GtkBox::new(Orientation::Horizontal, 8);
-        actions.set_halign(gtk::Align::End);
-        actions.append(&cancel);
-        actions.append(&save);
-        let body = GtkBox::new(Orientation::Vertical, 10);
-        body.append(&text_view);
-        body.append(&actions);
-        let dialog = self.themed_dialog("Edit Note", &body);
-        text_view.buffer().connect_changed({
-            let save = save.clone();
-            move |buffer| {
-                let value = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-                save.set_sensitive(!value.trim().is_empty());
-            }
-        });
-        cancel.connect_clicked({
-            let dialog = dialog.clone();
-            move |_| dialog.close()
-        });
-        save.connect_clicked({
-            let dialog = dialog.clone();
-            let text_view = text_view.clone();
-            let annotation = annotation.clone();
-            let h = Handle(self.me.borrow().clone());
-            move |_| {
-                let buffer = text_view.buffer();
-                let value = buffer
-                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                    .trim()
-                    .to_string();
-                if value.is_empty() {
-                    return;
-                }
-                dialog.close();
-                if let Some(ui) = h.get() {
-                    let mut updated = annotation.clone();
-                    updated.kind = AnnotationKind::Note { text: value };
-                    ui.upsert_annotation(updated);
-                }
-            }
-        });
-        dialog.present();
-        text_view.grab_focus();
-    }
-
-    pub(crate) fn upsert_annotation(&self, annotation: Annotation) {
-        let path = {
-            let st = self.inner.borrow();
-            let Some(doc) = st.view.doc.as_ref() else {
-                return;
-            };
-            doc.path.clone()
-        };
-        let result = {
-            let st = self.inner.borrow();
-            st.annotations.as_ref().map(|store| {
-                let mut candidate = store.clone();
-                candidate.add(&path, annotation.clone());
-                candidate.save().map(|_| candidate)
-            })
-        };
-        match result {
-            Some(Ok(candidate)) => {
-                let mut st = self.inner.borrow_mut();
-                st.annotations = Some(candidate);
-                st.pane.targeted_annotation = Some(annotation.id);
-                drop(st);
-                self.queue_pages_draw();
-                self.update_annotation_actions();
-                self.rebuild_marks();
-            }
-            Some(Err(error)) => self.alert("Could not save annotation", &error),
-            None => self.alert("Annotations unavailable", &self.annotation_store_error()),
-        }
     }
 
     pub(crate) fn target_annotation_at(&self, x: f64, y: f64) -> bool {

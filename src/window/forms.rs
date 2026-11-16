@@ -137,20 +137,6 @@ pub(crate) struct TextPress {
 }
 
 impl Lector {
-    pub(crate) fn cancel_text_placement(&self) {
-        self.commit_text_draft();
-        self.text_press.borrow_mut().take();
-        let was_placing = self.text_placement.replace(false);
-        if !was_placing {
-            return;
-        }
-        if !self.draw_mode.get() {
-            self.pages_box.set_cursor_from_name(None);
-        }
-        self.queue_pages_draw();
-        self.update_chrome();
-    }
-
     fn doc_point(&self, x: f64, y: f64) -> Option<(i32, f64, f64)> {
         let (page, px, py) = self.hit_at(x, y)?;
         let st = self.inner.borrow();
@@ -295,7 +281,7 @@ impl Lector {
             draft.x = origin.0;
             draft.y = origin.1;
         }
-        self.queue_pages_draw();
+        self.queue_page_draw(page);
     }
 
     /// A moved box with text is placed at once; a click keeps typing.
@@ -314,7 +300,7 @@ impl Lector {
         if has_text {
             self.commit_text_draft();
         }
-        if self.text_placement.get() {
+        if self.tool.get() == Tool::Text {
             self.pages_box
                 .set_cursor_from_name(Some(if self.text_draft.borrow().is_some() {
                     "text"
@@ -343,7 +329,7 @@ impl Lector {
             return;
         };
         self.stop_text_input();
-        if self.text_placement.get() {
+        if self.tool.get() == Tool::Text {
             self.pages_box.set_cursor_from_name(Some("crosshair"));
         }
         if draft.text.trim().is_empty() {
@@ -406,7 +392,7 @@ impl Lector {
         };
         self.stop_text_input();
         self.text_press.borrow_mut().take();
-        if self.text_placement.get() {
+        if self.tool.get() == Tool::Text {
             self.pages_box.set_cursor_from_name(Some("crosshair"));
         }
         if let Some(old) = draft.replaced {
@@ -503,10 +489,13 @@ impl Lector {
     }
 
     fn edit_draft(&self, edit: impl FnOnce(&mut TextDraft)) {
-        if let Some(draft) = self.text_draft.borrow_mut().as_mut() {
+        let page = self.text_draft.borrow_mut().as_mut().map(|draft| {
             edit(draft);
+            draft.page
+        });
+        if let Some(page) = page {
+            self.queue_page_draw(page);
         }
-        self.queue_pages_draw();
         self.update_chrome();
     }
 
@@ -538,6 +527,13 @@ impl Lector {
         self.queue_pages_draw();
         self.ensure_visible_rasters();
         self.update_chrome();
+    }
+
+    /// Like [`Self::pdf_changed`] for edits that come in bursts (pen strokes,
+    /// typing in a form field): the page renders again once they pause.
+    pub(crate) fn pdf_changed_soon(&self, page: i32) {
+        self.hold_rasters();
+        self.pdf_changed(page);
     }
 
     pub(crate) fn confirm_discard(&self, action: impl FnOnce(&Lector) + 'static) {
@@ -584,17 +580,7 @@ impl Lector {
     }
 
     pub(crate) fn add_text_dialog(&self) {
-        self.cancel_draw();
-        if self.inner.borrow().view.doc.is_none() {
-            return;
-        }
-        self.commit_text_draft();
-        self.text_placement.set(true);
-        self.inner.borrow_mut().view.selection = None;
-        self.pages_box.set_cursor_from_name(Some("crosshair"));
-        self.pages_box.grab_focus();
-        self.queue_pages_draw();
-        self.update_chrome();
+        self.start_tool(Tool::Text);
     }
 
     pub(crate) fn forms_dialog(&self) -> Option<gtk::Window> {
@@ -647,7 +633,7 @@ impl Lector {
                         let value = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
                         field.text_set_text(&value);
                         if let Some(ui) = h.get() {
-                            ui.pdf_changed(page);
+                            ui.pdf_changed_soon(page);
                         }
                     });
                     body.append(&text);
@@ -665,7 +651,7 @@ impl Lector {
                         }
                         field.text_set_text(&entry.text());
                         if let Some(ui) = h.get() {
-                            ui.pdf_changed(page);
+                            ui.pdf_changed_soon(page);
                         }
                     });
                     body.append(&entry);
@@ -692,7 +678,7 @@ impl Lector {
                         }
                         field.button_set_state(button.is_active());
                         if let Some(ui) = h.get() {
-                            ui.pdf_changed(page);
+                            ui.pdf_changed_soon(page);
                         }
                     });
                     body.append(&button);
@@ -717,7 +703,7 @@ impl Lector {
                                     field.choice_toggle_item(i as i32);
                                 }
                                 if let Some(ui) = h.get() {
-                                    ui.pdf_changed(page);
+                                    ui.pdf_changed_soon(page);
                                 }
                             });
                             body.append(&button);
@@ -744,7 +730,7 @@ impl Lector {
                                 selected_field.choice_select_item(drop.selected() as i32);
                             }
                             if let Some(ui) = selected_h.get() {
-                                ui.pdf_changed(page);
+                                ui.pdf_changed_soon(page);
                             }
                         });
                         body.append(&drop);
@@ -759,7 +745,7 @@ impl Lector {
                                 }
                                 field.choice_set_text(&entry.text());
                                 if let Some(ui) = h.get() {
-                                    ui.pdf_changed(page);
+                                    ui.pdf_changed_soon(page);
                                 }
                             });
                             body.append(&entry);

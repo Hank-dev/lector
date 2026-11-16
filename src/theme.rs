@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use gtk::prelude::*;
@@ -80,7 +79,9 @@ impl Default for Theme {
             cyan: "#7dcfff".into(),
             blue: "#7aa2f7".into(),
             magenta: "#bb9af7".into(),
-            font: "JetBrainsMono Nerd Font".into(),
+            // Fontconfig resolves the alias to the Omarchy font in-process.
+            // Asking `omarchy font current` cost a 60 ms subprocess per start.
+            font: "monospace".into(),
             font_px: 12,
             radius: 8,
             chrome_alpha: 0.95,
@@ -115,7 +116,6 @@ impl Theme {
                 apply_shell(&mut t, &text);
             }
         }
-        t.font = omarchy_font();
         t.radius = hypr_rounding().unwrap_or(t.radius);
         t
     }
@@ -839,18 +839,6 @@ fn parse_simple_toml(text: &str) -> HashMap<String, String> {
         }
     }
     map
-}
-
-fn omarchy_font() -> String {
-    if let Ok(out) = Command::new("omarchy").args(["font", "current"]).output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return s;
-            }
-        }
-    }
-    "JetBrainsMono Nerd Font".into()
 }
 
 fn hypr_rounding() -> Option<i32> {

@@ -4,7 +4,7 @@ use crate::annotations::AnnotationStore;
 use crate::doc::{OpenDoc, SearchOptions};
 use crate::session::Session;
 use crate::theme::Theme;
-use crate::view::{Layout, LayoutMode, PdfMode, RasterCache, Selection, Zoom};
+use crate::view::{Layout, LayoutMode, PageGeom, PdfMode, RasterCache, RasterKey, Selection, Zoom};
 
 use super::{NavigationHistory, Sidebar};
 
@@ -116,4 +116,29 @@ pub(crate) struct Inner {
     pub raster: RasterCache,
     pub raster_gen: u64,
     pub navigation: NavigationHistory,
+}
+
+impl Inner {
+    /// Records the open document's page, zoom and rotation in the session.
+    pub fn remember_view(&mut self) {
+        if let Some(doc) = self.view.doc.as_ref() {
+            self.session.remember_with_rotation(
+                &doc.path,
+                self.view.page,
+                self.view.zoom,
+                self.view.rotation,
+            );
+        }
+    }
+
+    /// Cache key of the raster that shows `geom` in the current view.
+    pub fn raster_key(&self, geom: &PageGeom, dpr: f64) -> RasterKey {
+        RasterKey::from_geom(
+            geom,
+            self.view.rotation,
+            self.view.pdf_mode,
+            self.theme.pdf_palette(),
+            dpr,
+        )
+    }
 }
