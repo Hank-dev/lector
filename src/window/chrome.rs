@@ -255,6 +255,7 @@ impl Lector {
                 adjustment.upper(),
                 adjustment.page_size(),
             ) {
+                self.cancel_view_restore();
                 adjustment.set_value(target);
                 return glib::Propagation::Stop;
             }

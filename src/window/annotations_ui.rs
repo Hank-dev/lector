@@ -169,7 +169,7 @@ impl Lector {
                 .map(|store| -> Result<AnnotationStore, String> {
                     let mut candidate = store.clone();
                     if change(&mut candidate, &doc.path) {
-                        candidate.save()?;
+                        candidate.save(&doc.path)?;
                     }
                     Ok(candidate)
                 })

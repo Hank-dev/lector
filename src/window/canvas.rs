@@ -1,6 +1,12 @@
 use super::*;
 
 impl Lector {
+    pub(crate) fn cancel_view_restore(&self) {
+        let mut st = self.inner.borrow_mut();
+        st.layout_gen = st.layout_gen.wrapping_add(1);
+        st.ignore_scroll = false;
+    }
+
     pub(crate) fn canvas_scroll(&self, ctrl: bool, dy: f64) -> glib::Propagation {
         if canvas_scroll_response(ctrl, dy, self.pinch_active.get()) == glib::Propagation::Stop {
             if ctrl && dy != 0.0 && !self.pinch_active.get() {
@@ -9,9 +15,7 @@ impl Lector {
             glib::Propagation::Stop
         } else {
             // New user panning wins over the bounded post-layout restore.
-            let mut st = self.inner.borrow_mut();
-            st.layout_gen = st.layout_gen.wrapping_add(1);
-            st.ignore_scroll = false;
+            self.cancel_view_restore();
             glib::Propagation::Proceed
         }
     }
@@ -101,6 +105,27 @@ impl Lector {
             // Until Poppler re-renders, keep committed ink visible.
             for (style, stroke) in doc.ink_display_strokes(index, rotation) {
                 paint_ink_polyline(cr, &stroke, geom.scale, ink(style.rgb), style.width);
+            }
+        }
+        if let Some(pending) = self.pending_ink.borrow().as_ref() {
+            if pending.page == index {
+                let color = ink(pending.style.rgb);
+                for stroke in &pending.strokes {
+                    let display = stroke
+                        .preview_doc_points
+                        .iter()
+                        .map(|(x, y)| {
+                            crate::annotations::document_point_to_display(
+                                *x,
+                                *y,
+                                page_width,
+                                page_height,
+                                rotation,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    paint_ink_polyline(cr, &display, geom.scale, color, pending.style.width);
+                }
             }
         }
         if let Some(stroke) = self.ink_stroke.borrow().as_ref() {
@@ -254,6 +279,7 @@ impl Lector {
             let mut st = self.inner.borrow_mut();
             // At small zooms more pages are near the view than the base
             // capacity holds; evicting them would re-render on every scroll.
+            st.raster.retain_visible_fallbacks(&needed);
             st.raster
                 .set_capacity(RASTER_CACHE_PAGES.max(needed.len() * 2));
             let mut pending = self.raster_pending.borrow_mut();
@@ -308,6 +334,7 @@ impl Lector {
     }
 
     fn resume_rasters(&self) {
+        self.flush_pending_ink();
         self.ensure_visible_rasters();
         if self.inner.borrow().pane.sidebar == Sidebar::Thumbs {
             self.schedule_thumbs();
@@ -333,6 +360,10 @@ impl Lector {
     }
 
     pub(crate) fn raster_one(&self, gen: u64) {
+        if self.rasters_held() {
+            self.raster_busy.set(false);
+            return;
+        }
         if raster_idle_is_stale(gen, self.inner.borrow().raster_gen) {
             self.raster_busy.set(false);
             self.kick_raster_idle();
@@ -507,15 +538,14 @@ impl Lector {
                 (self.scrolled.height() as f64 * 0.5).max(0.0),
             )
         });
-        let pages = self.inner.borrow().view.layout.pages.clone();
-        let (offset_x, offset_y) = self.canvas_center_offset(&pages);
+        let st = self.inner.borrow();
+        let (offset_x, offset_y) = self.canvas_center_offset(st.view.layout.content_size);
         let content_x = self.scrolled.hadjustment().value() + view_x - offset_x;
         let content_y = self.scrolled.vadjustment().value() + view_y - offset_y;
-        anchor_from_content(&pages, content_x, content_y, view_x, view_y)
+        anchor_from_content(&st.view.layout.pages, content_x, content_y, view_x, view_y)
     }
 
-    fn canvas_center_offset(&self, pages: &[crate::view::PageGeom]) -> (f64, f64) {
-        let (w, h) = layout_content_size(pages);
+    fn canvas_center_offset(&self, (w, h): (f64, f64)) -> (f64, f64) {
         (
             ((self.scrolled.width() as f64 - w.ceil()) * 0.5)
                 .floor()
@@ -527,10 +557,12 @@ impl Lector {
     }
 
     pub(crate) fn apply_anchor(&self, anchor: ViewportAnchor) {
-        let pages = self.inner.borrow().view.layout.pages.clone();
-        let (offset_x, offset_y) = self.canvas_center_offset(&pages);
-        let (x, y) = restored_scroll(anchor, &pages);
-        let (x, y) = (x + offset_x, y + offset_y);
+        let (x, y) = {
+            let st = self.inner.borrow();
+            let (offset_x, offset_y) = self.canvas_center_offset(st.view.layout.content_size);
+            let (x, y) = restored_scroll(anchor, &st.view.layout.pages);
+            (x + offset_x, y + offset_y)
+        };
         let h = self.scrolled.hadjustment();
         let v = self.scrolled.vadjustment();
         h.set_value(clamp_adjustment(x, h.lower(), h.upper(), h.page_size()));
@@ -557,7 +589,7 @@ impl Lector {
                     vertical.page_size(),
                 ));
             }
-            ViewRestore::SearchHit(hit) => self.show_search_hit(hit),
+            ViewRestore::Region { page, rect } => self.show_region(page, rect),
         }
         // Adjustment callbacks are suppressed during reflow. Reconcile the
         // virtualized pages explicitly against the restored viewport, not the
@@ -566,22 +598,20 @@ impl Lector {
         self.ensure_visible_rasters();
     }
 
-    /// Scrolls both axes so search hit `hit` is visible in the current layout.
-    pub(crate) fn show_search_hit(&self, hit: usize) {
+    fn show_region(&self, page: i32, rect: DocumentRect) {
         let target = {
             let st = self.inner.borrow();
-            let (Some(doc), Some((page, rect))) = (st.view.doc.as_ref(), st.search.hits.get(hit))
-            else {
+            let Some(doc) = st.view.doc.as_ref() else {
                 return;
             };
-            let (offset_x, offset_y) = self.canvas_center_offset(&st.view.layout.pages);
+            let (offset_x, offset_y) = self.canvas_center_offset(st.view.layout.content_size);
             let h = self.scrolled.hadjustment();
             let v = self.scrolled.vadjustment();
-            search_hit_scroll(
+            region_scroll(
                 &st.view.layout.pages,
                 doc,
                 st.view.rotation,
-                *page,
+                page,
                 rect,
                 (
                     h.value() - offset_x,
@@ -602,13 +632,31 @@ impl Lector {
         v.set_value(clamp_adjustment(y, v.lower(), v.upper(), v.page_size()));
     }
 
+    fn viewport_allocated(&self) -> bool {
+        let (content_w, content_h) = self.inner.borrow().view.layout.content_size;
+        let req_w = content_w.ceil().max(1.0);
+        let req_h = content_h.ceil().max(1.0);
+        let h = self.scrolled.hadjustment();
+        let v = self.scrolled.vadjustment();
+        let page_w = h.page_size();
+        let page_h = v.page_size();
+        page_w > 1.0
+            && page_h > 1.0
+            && (h.upper() - req_w.max(page_w)).abs() <= 2.0
+            && (v.upper() - req_h.max(page_h)).abs() <= 2.0
+    }
+
     pub(crate) fn schedule_view_restore(&self, restore: ViewRestore) {
+        let already_allocated = self.viewport_allocated();
         let gen = {
             let mut st = self.inner.borrow_mut();
-            st.ignore_scroll = true;
             st.layout_gen = st.layout_gen.wrapping_add(1);
+            st.ignore_scroll = !already_allocated;
             st.layout_gen
         };
+        if already_allocated {
+            return;
+        }
         let h = Handle(self.me.borrow().clone());
         let mut attempts = 0_u8;
         glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
@@ -619,9 +667,10 @@ impl Lector {
                 return glib::ControlFlow::Break;
             }
 
+            let allocated = ui.viewport_allocated();
             ui.apply_view_restore(restore);
             attempts += 1;
-            if attempts >= 6 {
+            if allocated || attempts >= 6 {
                 ui.inner.borrow_mut().ignore_scroll = false;
                 glib::ControlFlow::Break
             } else {
@@ -724,8 +773,13 @@ impl Lector {
     /// Like [`Self::sync_visible_page_widgets`] but repaints only widgets that
     /// moved or changed size; scrolling alone does not change a page's pixels.
     pub(crate) fn sync_page_widgets(&self, repaint_all: bool) {
-        let pages = self.inner.borrow().view.layout.pages.clone();
-        let (content_w, content_h) = layout_content_size(&pages);
+        let ((content_w, content_h), has_pages) = {
+            let st = self.inner.borrow();
+            (
+                st.view.layout.content_size,
+                !st.view.layout.pages.is_empty(),
+            )
+        };
         self.pages_box.set_size_request(
             content_w.ceil().max(1.0) as i32,
             content_h.ceil().max(1.0) as i32,
@@ -741,10 +795,17 @@ impl Lector {
         if content_w + 0.5 <= view_w.max(1.0) {
             self.scrolled.hadjustment().set_value(0.0);
         }
-        if pages.is_empty() {
+        if !has_pages {
             return;
         }
         let needed = self.visible_canvas_pages();
+        let visible_geoms = {
+            let st = self.inner.borrow();
+            needed
+                .iter()
+                .filter_map(|index| st.view.layout.page_geom(*index))
+                .collect::<Vec<_>>()
+        };
         let current = self
             .page_widgets
             .borrow()
@@ -763,20 +824,17 @@ impl Lector {
                     false
                 }
             });
-            for index in &needed {
-                if widgets.iter().any(|(existing, _)| existing == index) {
+            for geom in &visible_geoms {
+                if widgets.iter().any(|(existing, _)| *existing == geom.index) {
                     continue;
                 }
-                let Some(geom) = pages.iter().copied().find(|page| page.index == *index) else {
-                    continue;
-                };
-                let da = self.make_page_da(geom, &h);
+                let da = self.make_page_da(*geom, &h);
                 self.pages_box.put(&da, geom.x, geom.y);
-                widgets.push((*index, da));
+                widgets.push((geom.index, da));
             }
         }
         let widgets = self.page_widgets.borrow();
-        for geom in &pages {
+        for geom in &visible_geoms {
             if let Some((_, da)) = widgets.iter().find(|(i, _)| *i == geom.index) {
                 let (pw, ph) = page_alloc_size(geom);
                 let resized = da.content_width() != pw || da.content_height() != ph;

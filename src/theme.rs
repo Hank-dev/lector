@@ -689,6 +689,12 @@ pub fn install_provider(provider: &CssProvider) {
     }
 }
 
+pub fn remove_provider(provider: &CssProvider) {
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_remove_provider_for_display(&display, provider);
+    }
+}
+
 /// Watch the current theme directory and the theme.name pointer. Debounced.
 pub fn watch<F>(callback: F) -> Option<gio::FileMonitor>
 where

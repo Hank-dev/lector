@@ -32,10 +32,7 @@ impl ViewState {
             rotation: 0,
             pdf_mode: PdfMode::Normal,
             page: 0,
-            layout: Layout {
-                pages: Vec::new(),
-                scale: 1.0,
-            },
+            layout: Layout::empty(),
             selection: None,
             view_w: 800.0,
             view_h: 700.0,

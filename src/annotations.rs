@@ -224,8 +224,12 @@ pub fn new_annotation_from_rects(
 }
 
 impl AnnotationStore {
-    pub fn load() -> Result<Self, String> {
-        Self::load_from_path(&annotation_path())
+    pub fn load(document: &Path) -> Result<Self, String> {
+        Self::load_with_legacy(&annotation_path(), document)
+    }
+
+    pub(crate) fn load_with_legacy(legacy: &Path, document: &Path) -> Result<Self, String> {
+        Self::load_from_path(&document_store_path(legacy, document)?)
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
@@ -242,8 +246,16 @@ impl AnnotationStore {
         Ok(store)
     }
 
-    pub fn save(&mut self) -> Result<(), String> {
-        self.save_to(&annotation_path())
+    pub fn save(&mut self, document: &Path) -> Result<(), String> {
+        self.save_with_legacy(&annotation_path(), document)
+    }
+
+    pub(crate) fn save_with_legacy(
+        &mut self,
+        legacy: &Path,
+        document: &Path,
+    ) -> Result<(), String> {
+        self.save_to(&document_store_path(legacy, document)?)
     }
 
     pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
@@ -360,6 +372,51 @@ impl AnnotationStore {
 
 fn annotation_path() -> PathBuf {
     crate::persist::user_config_file("lector", "annotations.toml")
+}
+
+fn document_filename(document: &Path) -> String {
+    let digest = glib::compute_checksum_for_data(
+        glib::ChecksumType::Sha256,
+        document.to_string_lossy().as_bytes(),
+    )
+    .expect("GLib supports SHA-256");
+    format!("{digest}.toml")
+}
+
+/// Split the original library once. Every reader goes through this gate, and
+/// a failed import can resume under the same lock without replacing a shard.
+fn document_store_path(legacy: &Path, document: &Path) -> Result<PathBuf, String> {
+    let dir = legacy.with_extension("");
+    let marker = dir.join(".imported");
+    let exists = |path: &Path| {
+        path.try_exists()
+            .map_err(|e| format!("inspect {}: {e}", path.display()))
+    };
+    if !exists(&marker)? && exists(legacy)? {
+        let lock = open_lock_file(&legacy.with_extension("toml.lock"))?;
+        lock.lock()
+            .map_err(|e| format!("lock {} for import: {e}", legacy.display()))?;
+        if !exists(&marker)? {
+            let library = AnnotationStore::load_from_path(legacy)?;
+            fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            for (key, annotations) in library.documents {
+                if annotations.is_empty() {
+                    continue;
+                }
+                let file = dir.join(document_filename(Path::new(&key)));
+                if !exists(&file)? {
+                    let store = AnnotationStore {
+                        documents: HashMap::from([(key, annotations)]),
+                        ..Default::default()
+                    };
+                    let text = toml::to_string_pretty(&store).map_err(|e| e.to_string())?;
+                    write_private_atomic(&file, text.as_bytes())?;
+                }
+            }
+            write_private_atomic(&marker, b"1\n")?;
+        }
+    }
+    Ok(dir.join(document_filename(document)))
 }
 
 #[cfg(test)]
@@ -643,5 +700,157 @@ mod tests {
         assert!(marks[0].rects.is_empty());
         assert_eq!(marks[0].fragments().count(), 1);
         fs::remove_dir_all(store_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_library_splits_into_per_document_files_and_keeps_original() {
+        let legacy = test_path("legacy-import");
+        let first_doc = Path::new("/documents/first.pdf");
+        let second_doc = Path::new("/documents/second.pdf");
+        let mut old_store = AnnotationStore::default();
+        old_store.add(first_doc, highlight("first-mark", 0));
+        old_store.add(second_doc, highlight("second-mark", 3));
+        old_store.save_to(&legacy).unwrap();
+        let legacy_before = fs::read_to_string(&legacy).unwrap();
+
+        let mut loaded_first = AnnotationStore::load_with_legacy(&legacy, first_doc).unwrap();
+        assert_eq!(
+            loaded_first.for_document(first_doc),
+            &[highlight("first-mark", 0)]
+        );
+        assert!(loaded_first.for_document(second_doc).is_empty());
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), legacy_before);
+
+        let shard_dir = legacy.with_extension("");
+        let second_shard = shard_dir.join(document_filename(second_doc));
+        let second_before = fs::read_to_string(&second_shard).unwrap();
+        loaded_first.add(first_doc, highlight("first-added", 1));
+        loaded_first.save_with_legacy(&legacy, first_doc).unwrap();
+
+        assert_eq!(fs::read_to_string(&second_shard).unwrap(), second_before);
+        let loaded_second = AnnotationStore::load_with_legacy(&legacy, second_doc).unwrap();
+        assert_eq!(
+            loaded_second.for_document(second_doc),
+            &[highlight("second-mark", 3)]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [
+                shard_dir.join(document_filename(first_doc)),
+                second_shard,
+                shard_dir.join(".imported"),
+                legacy.with_extension("toml.lock"),
+            ] {
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{} must be private",
+                    path.display()
+                );
+            }
+        }
+        fs::remove_dir_all(legacy.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn interrupted_import_resumes_without_replacing_existing_shards() {
+        let legacy = test_path("interrupted-import");
+        let first_doc = Path::new("/documents/first.pdf");
+        let second_doc = Path::new("/documents/second.pdf");
+        let mut old_store = AnnotationStore::default();
+        old_store.add(first_doc, highlight("legacy-first", 0));
+        old_store.add(second_doc, highlight("legacy-second", 2));
+        old_store.save_to(&legacy).unwrap();
+
+        let shard_dir = legacy.with_extension("");
+        fs::create_dir_all(&shard_dir).unwrap();
+        let first_shard = shard_dir.join(document_filename(first_doc));
+        let mut existing = AnnotationStore::default();
+        existing.add(first_doc, highlight("kept-first", 4));
+        existing.save_to(&first_shard).unwrap();
+        assert!(!shard_dir.join(".imported").exists());
+
+        let loaded_second = AnnotationStore::load_with_legacy(&legacy, second_doc).unwrap();
+        assert_eq!(
+            loaded_second.for_document(second_doc),
+            &[highlight("legacy-second", 2)]
+        );
+        assert!(shard_dir.join(".imported").exists());
+
+        let loaded_first = AnnotationStore::load_with_legacy(&legacy, first_doc).unwrap();
+        assert_eq!(
+            loaded_first.for_document(first_doc),
+            &[highlight("kept-first", 4)]
+        );
+        fs::remove_dir_all(legacy.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn concurrent_writers_import_and_edit_per_document_stores_safely() {
+        let legacy = test_path("concurrent-import");
+        let shared_doc = PathBuf::from("/documents/shared.pdf");
+        let other_doc = PathBuf::from("/documents/other.pdf");
+        let mut old_store = AnnotationStore::default();
+        old_store.add(&shared_doc, highlight("from-legacy", 0));
+        old_store.add(&other_doc, highlight("other-legacy", 1));
+        old_store.save_to(&legacy).unwrap();
+
+        let workers = (0..4)
+            .map(|i| {
+                let legacy = legacy.clone();
+                let doc = if i < 3 {
+                    shared_doc.clone()
+                } else {
+                    other_doc.clone()
+                };
+                std::thread::spawn(move || {
+                    let mut store = AnnotationStore::load_with_legacy(&legacy, &doc).unwrap();
+                    store.add(&doc, highlight(&format!("worker-{i}"), i));
+                    store.save_with_legacy(&legacy, &doc).unwrap();
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let shared = AnnotationStore::load_with_legacy(&legacy, &shared_doc).unwrap();
+        let mut shared_ids = shared
+            .for_document(&shared_doc)
+            .iter()
+            .map(|mark| mark.id.as_str())
+            .collect::<Vec<_>>();
+        shared_ids.sort();
+        assert_eq!(
+            shared_ids,
+            vec!["from-legacy", "worker-0", "worker-1", "worker-2"]
+        );
+
+        let other = AnnotationStore::load_with_legacy(&legacy, &other_doc).unwrap();
+        let mut other_ids = other
+            .for_document(&other_doc)
+            .iter()
+            .map(|mark| mark.id.as_str())
+            .collect::<Vec<_>>();
+        other_ids.sort();
+        assert_eq!(other_ids, vec!["other-legacy", "worker-3"]);
+        fs::remove_dir_all(legacy.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn corrupt_legacy_library_blocks_import_and_stays_untouched() {
+        let legacy = test_path("corrupt-legacy");
+        let doc = Path::new("/documents/a.pdf");
+        let corrupt = "broken = [toml";
+        fs::write(&legacy, corrupt).unwrap();
+
+        assert!(AnnotationStore::load_with_legacy(&legacy, doc).is_err());
+        let mut fresh = AnnotationStore::default();
+        fresh.add(doc, highlight("new", 0));
+        assert!(fresh.save_with_legacy(&legacy, doc).is_err());
+        assert!(!legacy.with_extension("").join(".imported").exists());
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), corrupt);
+        fs::remove_dir_all(legacy.parent().unwrap()).unwrap();
     }
 }

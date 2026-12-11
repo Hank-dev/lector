@@ -126,6 +126,10 @@ fn step_text_size(size: f64, larger: bool) -> f64 {
 /// re-creates Poppler objects; a drawing keeps its object while strokes are
 /// added. Removing from the manager dialog clears the stack.
 pub(crate) enum EditUndo {
+    /// A pen stroke still buffered in memory before flushing to Poppler.
+    PendingStroke {
+        page: i32,
+    },
     Stroke {
         page: i32,
         annot: poppler::AnnotInk,
@@ -442,6 +446,7 @@ impl Lector {
     /// Draw session starts new drawings, so stroke grouping ends here too.
     pub(crate) fn finish_edit_mode(&self) {
         self.commit_text_draft();
+        self.flush_pending_ink();
         self.text_press.borrow_mut().take();
         self.ink_stroke.borrow_mut().take();
         self.ink_groups.borrow_mut().clear();
@@ -464,6 +469,7 @@ impl Lector {
     pub(crate) fn reset_edit_history(&self) {
         self.edit_undo.borrow_mut().clear();
         self.ink_groups.borrow_mut().clear();
+        self.pending_ink.borrow_mut().take();
     }
 
     pub(crate) fn undo_edit(&self) {
@@ -475,16 +481,30 @@ impl Lector {
             return;
         };
         let page = match &step {
-            EditUndo::Stroke { page, .. }
+            EditUndo::PendingStroke { page }
+            | EditUndo::Stroke { page, .. }
             | EditUndo::Drawing { page, .. }
             | EditUndo::Text { page, .. } => *page,
         };
+        if matches!(step, EditUndo::PendingStroke { .. }) {
+            let mut pending = self.pending_ink.borrow_mut();
+            if let Some(group) = pending.as_mut() {
+                group.strokes.pop();
+                if group.strokes.is_empty() {
+                    *pending = None;
+                }
+            }
+            drop(pending);
+            self.pdf_changed_soon(page);
+            return;
+        }
         let result = {
             let st = self.inner.borrow();
             let Some(doc) = st.view.doc.as_ref() else {
                 return;
             };
             match &step {
+                EditUndo::PendingStroke { .. } => Ok(()),
                 EditUndo::Stroke { page, annot } => {
                     doc.pop_ink_stroke(*page, annot).map(|removed| {
                         if removed {
@@ -529,6 +549,7 @@ impl Lector {
     pub(crate) fn edits_manager_dialog(&self) -> Option<gtk::Window> {
         use poppler::prelude::*;
         self.commit_text_draft();
+        self.flush_pending_ink();
         let st = self.inner.borrow();
         let doc = st.view.doc.as_ref()?;
         let document = doc.document.clone();

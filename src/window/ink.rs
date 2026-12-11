@@ -1,5 +1,20 @@
 use super::*;
 
+pub(crate) struct PendingInkStroke {
+    /// Raw top-origin document points committed to Poppler when flushed.
+    pub(crate) doc_points: Vec<(f64, f64)>,
+    /// Smoothed/clamped top-origin document points for immediate live drawing.
+    pub(crate) preview_doc_points: Vec<(f64, f64)>,
+}
+
+/// Completed pen strokes buffered in memory until the pen pauses, the tool
+/// exits, or the document is saved/printed. Avoids O(N^2) Poppler rewrites.
+pub(crate) struct PendingInkGroup {
+    pub(crate) page: i32,
+    pub(crate) style: crate::doc::InkStyle,
+    pub(crate) strokes: Vec<PendingInkStroke>,
+}
+
 pub(crate) struct ActiveInk {
     pub(crate) page: i32,
     pub(crate) points: Vec<(f64, f64)>,
@@ -138,42 +153,103 @@ impl Lector {
             return;
         };
         let style = self.pen.get().ink_style();
-        let group = self
+        let prepared = {
+            let st = self.inner.borrow();
+            let Some(doc) = st.view.doc.as_ref() else {
+                return;
+            };
+            let doc_points = stroke
+                .points
+                .iter()
+                .map(|(x, y)| display_point_to_document(doc, stroke.page, st.view.rotation, *x, *y))
+                .collect::<Vec<_>>();
+            doc.smooth_ink_document_stroke(stroke.page, &doc_points)
+                .map(|preview_doc_points| PendingInkStroke {
+                    doc_points,
+                    preview_doc_points,
+                })
+        };
+        let pending_stroke = match prepared {
+            Ok(pending_stroke) => pending_stroke,
+            Err(error) => {
+                self.queue_page_draw(stroke.page);
+                self.alert("Could not add drawing", &error);
+                return;
+            }
+        };
+        let needs_flush = self
+            .pending_ink
+            .borrow()
+            .as_ref()
+            .is_some_and(|group| group.page != stroke.page || group.style != style);
+        if needs_flush {
+            self.flush_pending_ink();
+        }
+        {
+            let mut pending = self.pending_ink.borrow_mut();
+            match pending.as_mut() {
+                Some(group) => group.strokes.push(pending_stroke),
+                None => {
+                    *pending = Some(PendingInkGroup {
+                        page: stroke.page,
+                        style,
+                        strokes: vec![pending_stroke],
+                    });
+                }
+            }
+        }
+        self.push_undo(EditUndo::PendingStroke { page: stroke.page });
+        self.pdf_changed_soon(stroke.page);
+    }
+
+    /// Commits any buffered pen strokes to Poppler in a single update and
+    /// upgrades their undo entries to reference the Poppler annotation.
+    pub(crate) fn flush_pending_ink(&self) {
+        let Some(group) = self.pending_ink.borrow_mut().take() else {
+            return;
+        };
+        if group.strokes.is_empty() {
+            return;
+        }
+        let existing = self
             .ink_groups
             .borrow()
-            .get(&stroke.page)
-            .filter(|(group_style, _)| *group_style == style)
+            .get(&group.page)
+            .filter(|(group_style, _)| *group_style == group.style)
             .map(|(_, annot)| annot.clone());
+        let raw_strokes = group
+            .strokes
+            .iter()
+            .map(|s| s.doc_points.clone())
+            .collect::<Vec<_>>();
         let result = {
             let st = self.inner.borrow();
             let Some(doc) = st.view.doc.as_ref() else {
                 return;
             };
-            let points = stroke
-                .points
-                .iter()
-                .map(|(x, y)| display_point_to_document(doc, stroke.page, st.view.rotation, *x, *y))
-                .collect::<Vec<_>>();
-            match group {
+            match existing {
                 Some(annot) => doc
-                    .append_ink_stroke(stroke.page, &annot, &points)
+                    .append_ink_strokes(group.page, &annot, &raw_strokes)
                     .map(|_| annot),
-                None => doc.add_ink_drawing(stroke.page, &[points], style),
+                None => doc.add_ink_drawing(group.page, &raw_strokes, group.style),
             }
         };
         match result {
             Ok(annot) => {
                 self.ink_groups
                     .borrow_mut()
-                    .insert(stroke.page, (style, annot.clone()));
-                self.push_undo(EditUndo::Stroke {
-                    page: stroke.page,
-                    annot,
-                });
-                self.pdf_changed_soon(stroke.page);
+                    .insert(group.page, (group.style, annot.clone()));
+                for step in self.edit_undo.borrow_mut().iter_mut() {
+                    if matches!(step, EditUndo::PendingStroke { page } if *page == group.page) {
+                        *step = EditUndo::Stroke {
+                            page: group.page,
+                            annot: annot.clone(),
+                        };
+                    }
+                }
             }
             Err(error) => {
-                self.queue_page_draw(stroke.page);
+                *self.pending_ink.borrow_mut() = Some(group);
                 self.alert("Could not add drawing", &error);
             }
         }

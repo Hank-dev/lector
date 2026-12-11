@@ -778,3 +778,37 @@ fn a_stamped_signature_is_one_drawing_with_every_stroke() {
     assert!(doc.ink_annotations().is_empty());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn batch_append_ink_strokes_matches_single_stroke_appends() {
+    let style = crate::doc::InkStyle::default();
+    let strokes: Vec<Vec<(f64, f64)>> = (0..12)
+        .map(|i| {
+            let y = 80.0 + f64::from(i) * 20.0;
+            vec![(60.0, y), (140.0, y + 6.0), (220.0, y - 4.0)]
+        })
+        .collect();
+
+    let single_path = crate::doc::write_test_pdf("ink-batch-single", &[""]);
+    let single_doc = OpenDoc::open(&single_path, None).unwrap();
+    let single_annot = single_doc.add_ink_drawing(0, &strokes[..1], style).unwrap();
+    for stroke in &strokes[1..] {
+        single_doc
+            .append_ink_stroke(0, &single_annot, stroke)
+            .unwrap();
+    }
+
+    let batch_path = crate::doc::write_test_pdf("ink-batch-multi", &[""]);
+    let batch_doc = OpenDoc::open(&batch_path, None).unwrap();
+    let batch_annot = batch_doc.add_ink_drawing(0, &strokes[..4], style).unwrap();
+    batch_doc
+        .append_ink_strokes(0, &batch_annot, &strokes[4..])
+        .unwrap();
+
+    assert_eq!(
+        batch_doc.ink_document_strokes(0),
+        single_doc.ink_document_strokes(0)
+    );
+    std::fs::remove_file(single_path).unwrap();
+    std::fs::remove_file(batch_path).unwrap();
+}

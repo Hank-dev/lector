@@ -569,6 +569,7 @@ impl Lector {
 
     pub(crate) fn save_copy_to(&self, path: &Path) -> Result<(), String> {
         self.commit_text_draft();
+        self.flush_pending_ink();
         {
             let st = self.inner.borrow();
             let doc = st.view.doc.as_ref().ok_or("No document")?;

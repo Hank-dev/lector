@@ -747,9 +747,13 @@ impl OpenDoc {
         Ok(())
     }
 
-    /// Smooths a top-origin stroke and converts it to clamped PDF coordinates.
+    /// Smooths a top-origin stroke and clamps it to page coordinates.
     /// A stroke too short to be a line is a tap and becomes a dot.
-    fn ink_pdf_stroke(&self, index: i32, points: &[(f64, f64)]) -> Result<Vec<(f64, f64)>, String> {
+    pub(crate) fn smooth_ink_document_stroke(
+        &self,
+        index: i32,
+        points: &[(f64, f64)],
+    ) -> Result<Vec<(f64, f64)>, String> {
         let points = match smooth_ink_stroke(points) {
             Some(points) => points,
             None => ink_dot(
@@ -762,7 +766,18 @@ impl OpenDoc {
         let (width, height) = self.size(index, 0);
         Ok(points
             .iter()
-            .map(|(x, y)| (x.clamp(0.0, width), height - y.clamp(0.0, height)))
+            .map(|(x, y)| (x.clamp(0.0, width), y.clamp(0.0, height)))
+            .collect())
+    }
+
+    /// Smooths a top-origin stroke and converts it to clamped PDF coordinates.
+    /// A stroke too short to be a line is a tap and becomes a dot.
+    fn ink_pdf_stroke(&self, index: i32, points: &[(f64, f64)]) -> Result<Vec<(f64, f64)>, String> {
+        let (_, height) = self.size(index, 0);
+        Ok(self
+            .smooth_ink_document_stroke(index, points)?
+            .into_iter()
+            .map(|(x, y)| (x, height - y))
             .collect())
     }
 
@@ -810,15 +825,32 @@ impl OpenDoc {
     }
 
     /// Adds a stroke to an existing drawing so a signature stays one object.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn append_ink_stroke(
         &self,
         index: i32,
         annot: &poppler::AnnotInk,
         points: &[(f64, f64)],
     ) -> Result<(), String> {
-        let stroke = self.ink_pdf_stroke(index, points)?;
+        self.append_ink_strokes(index, annot, &[points.to_vec()])
+    }
+
+    /// Adds multiple strokes to an existing drawing in one Poppler update.
+    pub fn append_ink_strokes(
+        &self,
+        index: i32,
+        annot: &poppler::AnnotInk,
+        strokes: &[Vec<(f64, f64)>],
+    ) -> Result<(), String> {
+        if strokes.is_empty() {
+            return Ok(());
+        }
+        let additions = strokes
+            .iter()
+            .map(|points| self.ink_pdf_stroke(index, points))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut paths = Self::ink_pdf_paths(annot);
-        paths.push(stroke);
+        paths.extend(additions);
         Self::set_ink_paths(annot, &paths);
         self.markup_changed(index);
         Ok(())

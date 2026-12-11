@@ -48,11 +48,7 @@ impl Lector {
     /// Enter in the find bar: the next hit of the query already searched,
     /// otherwise a new search.
     pub(crate) fn search_or_step(&self, query: &str) {
-        let searched = {
-            let st = self.inner.borrow();
-            !st.search.hits.is_empty() && st.search.query == query.trim()
-        };
-        if searched {
+        if self.inner.borrow().search.query == query.trim() {
             self.search_step(1);
         } else {
             self.search(query);
@@ -146,11 +142,22 @@ impl Lector {
     }
 
     pub(crate) fn jump_search(&self) {
-        let (page, n, i) = {
+        let (page, rect, n, i) = {
             let st = self.inner.borrow();
             let n = st.search.hits.len();
             match st.search.idx {
-                Some(i) if i < n => (st.search.hits[i].0, n, i),
+                Some(i) if i < n => {
+                    let Some(doc) = st.view.doc.as_ref() else {
+                        return;
+                    };
+                    let (page, hit) = st.search.hits[i];
+                    (
+                        page,
+                        crate::view::search_document_rect(doc, page, &hit),
+                        n,
+                        i,
+                    )
+                }
                 _ => {
                     self.search_info
                         .set_text(if n == 0 { "Not found" } else { "" });
@@ -160,41 +167,16 @@ impl Lector {
             }
         };
         self.search_info.set_text(&format!("{} of {}", i + 1, n));
-        self.scroll_to_search_hit(page, i);
+        self.scroll_to_region(page, rect);
         self.sync_search_results();
         self.queue_pages_draw();
-    }
-
-    pub(crate) fn scroll_to_search_hit(&self, page: i32, hit: usize) {
-        {
-            let mut st = self.inner.borrow_mut();
-            let n = st.view.doc.as_ref().map(|doc| doc.n_pages).unwrap_or(1);
-            st.view.page = page.clamp(0, (n - 1).max(0));
-            st.remember_view();
-        }
-        self.update_chrome();
-        if self.inner.borrow().view.layout_mode != LayoutMode::Continuous {
-            // The hit's page may not be laid out yet; place it after reflow.
-            self.reflow_restore(ViewRestore::SearchHit(hit));
-            return;
-        }
-        self.inner.borrow_mut().ignore_scroll = true;
-        self.show_search_hit(hit);
-        self.inner.borrow_mut().ignore_scroll = false;
-        self.sync_visible_page_widgets();
-        self.ensure_visible_rasters();
     }
 
     pub(crate) fn hide_search(&self) {
         self.cancel_live_search();
         self.find_bar.set_reveal_child(false);
-        {
-            let mut st = self.inner.borrow_mut();
-            st.search.hits.clear();
-            st.search.snippets.clear();
-            st.search.idx = None;
-            st.search.gen = st.search.gen.wrapping_add(1);
-        }
+        self.inner.borrow_mut().search.invalidate();
+        self.search_info.set_text("");
         self.clear_search_results();
         self.queue_pages_draw();
         self.pages_box.grab_focus();

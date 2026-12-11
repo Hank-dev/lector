@@ -497,34 +497,29 @@ fn actual_sidebar_population_is_lazy_and_reused() {
     let path = crate::doc::write_test_pdf("lazy-sidebar", &[""; 1000]);
     let start = std::time::Instant::now();
     ui.open_path(&path, None);
-    let mut rows = 0;
-    let mut child = ui.thumbs.first_child();
-    while let Some(row) = child {
-        rows += 1;
-        child = row.next_sibling();
-    }
+    let rows = ui.thumbs_model.n_items();
     eprintln!(
-        "synthetic unpresented 1000-page open: {:?}; thumbnail rows={rows}",
+        "synthetic unpresented 1000-page open: {:?}; thumbnail items={rows}",
         start.elapsed()
     );
-    assert_eq!(rows, 0, "hidden pane must construct no thumbnail rows");
+    assert_eq!(rows, 0, "hidden pane must populate no thumbnail items");
     ui.set_sidebar_visible(true);
     assert_eq!(ui.inner.borrow().pane.sidebar, Sidebar::Outline);
-    assert!(ui.thumbs.first_child().is_none());
+    assert_eq!(ui.thumbs_model.n_items(), 0);
     ui.stack.set_visible_child_name("thumbs");
-    let first = ui.thumbs.first_child().expect("thumbnail tab populated");
-    assert!(ui.thumbs.row_at_index(999).is_some());
+    assert_eq!(ui.thumbs_model.n_items(), 1000);
+    let first = ui.thumbs_model.item(0).expect("thumbnail tab populated");
     ui.stack.set_visible_child_name("marks");
     ui.stack.set_visible_child_name("thumbs");
     assert_eq!(
-        ui.thumbs.first_child().unwrap(),
+        ui.thumbs_model.item(0).unwrap(),
         first,
-        "tab switching rebuilt rows"
+        "tab switching rebuilt thumbnails"
     );
     ui.set_sidebar_visible(false);
     ui.set_sidebar_visible(true);
     ui.stack.set_visible_child_name("thumbs");
-    assert_eq!(ui.thumbs.first_child().unwrap(), first);
+    assert_eq!(ui.thumbs_model.item(0).unwrap(), first);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -559,7 +554,9 @@ fn actual_marks_selection_follows_target_after_sidebar_reuse() {
     }
     ui.set_sidebar_visible(true);
     ui.stack.set_visible_child_name("marks");
+    let original_row = ui.marks.row_at_index(0).unwrap();
     ui.activate_mark(&id);
+    assert_eq!(ui.marks.selected_row().as_ref(), Some(&original_row));
     assert_eq!(
         ui.marks
             .selected_row()
@@ -1425,15 +1422,9 @@ fn actual_draw_stroke_commits_and_can_be_removed() {
         .unwrap();
     drag.emit_by_name::<()>("drag-end", &[&(160. * scale), &(30. * scale)]);
     assert_eq!(
-        ui.inner
-            .borrow()
-            .view
-            .doc
-            .as_ref()
-            .unwrap()
-            .ink_annotations()
-            .len(),
-        1
+        ui.pending_ink.borrow().as_ref().map(|g| g.strokes.len()),
+        Some(1),
+        "active stroke group stays buffered while drawing"
     );
     assert!(
         ui.tool.get() == Tool::Draw,
@@ -1443,6 +1434,13 @@ fn actual_draw_stroke_commits_and_can_be_removed() {
     ui.drag_begin(x, y + 40. * scale);
     ui.drag_update(x + 80. * scale, y + 40. * scale);
     drag.emit_by_name::<()>("drag-end", &[&(80. * scale), &0.0_f64]);
+    assert_eq!(
+        ui.pending_ink.borrow().as_ref().map(|g| g.strokes.len()),
+        Some(2),
+        "second stroke joins the buffered group"
+    );
+    let copy = path.with_extension("drawn.pdf");
+    ui.save_copy_to(&copy).unwrap();
     {
         let st = ui.inner.borrow();
         let doc = st.view.doc.as_ref().unwrap();
@@ -1453,8 +1451,6 @@ fn actual_draw_stroke_commits_and_can_be_removed() {
         );
         assert_eq!(doc.ink_document_strokes(0).len(), 2);
     }
-    let copy = path.with_extension("drawn.pdf");
-    ui.save_copy_to(&copy).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), original);
     let reopened = OpenDoc::open(&copy, None).unwrap();
     assert_eq!(reopened.ink_annotations().len(), 1);
@@ -1820,7 +1816,11 @@ fn actual_draw_tool_groups_by_pen_and_undoes_strokes() {
     ui.toggle_draw();
     stroke(&ui, 100.);
     stroke(&ui, 150.);
-    assert_eq!(counts(&ui), (1, 2));
+    assert_eq!(
+        counts(&ui),
+        (0, 0),
+        "active group stays buffered until pen change or pause"
+    );
     let red = ui
         .edit_bar
         .colors
@@ -1830,6 +1830,12 @@ fn actual_draw_tool_groups_by_pen_and_undoes_strokes() {
         .unwrap();
     red.set_active(true);
     stroke(&ui, 200.);
+    assert_eq!(
+        counts(&ui),
+        (1, 2),
+        "changing pen flushes the previous group once"
+    );
+    ui.flush_pending_ink();
     assert_eq!(counts(&ui), (2, 3), "a new pen starts a new drawing");
     let red_strokes = ui
         .inner
@@ -2141,15 +2147,9 @@ fn actual_edit_rerenders_only_its_page_and_thumbnail() {
     ui.set_sidebar_visible(true);
     ui.stack.set_visible_child_name("thumbs");
     drain_for(&context, 300);
-    let picture = |ui: &Lector| {
-        ui.thumbs
-            .row_at_index(0)
-            .and_then(|row| row.child())
-            .and_then(|col| col.first_child())
-            .filter(|child| child.is::<gtk::Picture>())
-    };
-    let row = ui.thumbs.row_at_index(0).expect("thumbnail row");
-    let old_picture = picture(&ui).expect("thumbnail rendered");
+    let picture = |ui: &Lector| ui.thumb_pictures.borrow().get(&0).cloned();
+    let pic = picture(&ui).expect("thumbnail bound");
+    let old_paintable = pic.paintable().expect("thumbnail rendered");
     let key = {
         let st = ui.inner.borrow();
         RasterKey::from_geom(
@@ -2181,12 +2181,12 @@ fn actual_edit_rerenders_only_its_page_and_thumbnail() {
     drain_for(&context, 300);
     assert!(ui.inner.borrow().raster.contains(&key));
     assert_eq!(
-        ui.thumbs.row_at_index(0).unwrap(),
-        row,
+        picture(&ui).unwrap(),
+        pic,
         "an edit must not rebuild the thumbnail list"
     );
-    let new_picture = picture(&ui).expect("thumbnail re-rendered");
-    assert_ne!(new_picture, old_picture);
+    let new_paintable = pic.paintable().expect("thumbnail re-rendered");
+    assert_ne!(new_paintable, old_paintable);
     ui.hold.borrow_mut().take();
     ui.window.set_visible(false);
     std::fs::remove_file(path).unwrap();
@@ -2415,13 +2415,7 @@ fn actual_rotation_redraws_thumbnails() {
     ui.set_sidebar_visible(true);
     ui.stack.set_visible_child_name("thumbs");
     drain_for(&context, 300);
-    let picture = |ui: &Lector| {
-        ui.thumbs
-            .row_at_index(0)
-            .and_then(|row| row.child())
-            .and_then(|col| col.first_child())
-            .and_then(|child| child.downcast::<gtk::Picture>().ok())
-    };
+    let picture = |ui: &Lector| ui.thumb_pictures.borrow().get(&0).cloned();
     let size = |picture: &gtk::Picture| {
         let paintable = picture.paintable().expect("thumbnail texture");
         (paintable.intrinsic_width(), paintable.intrinsic_height())
@@ -2733,12 +2727,14 @@ fn actual_click_in_draw_mode_leaves_a_dot() {
     let (x, y) = page_point(&ui, 150., 250.);
     ui.drag_begin(x, y);
     ui.drag_end(Some((x, y)));
+    ui.flush_pending_ink();
     assert_eq!(ink_counts(&ui), (1, 1), "a click is the dot of an i");
     // A dot joins the drawing of the strokes around it.
     let (x1, y1) = page_point(&ui, 150., 270.);
     let (x2, y2) = page_point(&ui, 150., 320.);
     ui.drag_begin(x1, y1);
     ui.drag_end(Some((x2, y2)));
+    ui.flush_pending_ink();
     assert_eq!(ink_counts(&ui), (1, 2));
     ui.key(Key::z, gdk::ModifierType::CONTROL_MASK);
     ui.key(Key::z, gdk::ModifierType::CONTROL_MASK);
@@ -2882,36 +2878,368 @@ fn actual_typing_with_a_tool_active_does_not_run_reader_shortcuts() {
 fn actual_thumbnail_rows_keep_their_size_while_filling() {
     let (ui, path) = search_window("org.omarchy.LectorThumbSizeTest", "thumb-size", &[""; 30]);
     let context = glib::MainContext::default();
+    // Hold rasters so initial ListView bind reserves size before rendering textures.
+    ui.hold_rasters();
     ui.window.present();
     ui.set_sidebar_visible(true);
     ui.stack.set_visible_child_name("thumbs");
-    let first_child = |index: i32| {
-        ui.thumbs
-            .row_at_index(index)
-            .and_then(|row| row.child())
-            .and_then(|col| col.first_child())
-            .expect("thumbnail row content")
-    };
-    let size = |widget: &gtk::Widget| (widget.width_request(), widget.height_request());
-    // Nothing is rendered yet: every row already has its thumbnail's size.
+    drain_for(&context, 200);
+    let pic = ui
+        .thumb_pictures
+        .borrow()
+        .get(&0)
+        .cloned()
+        .expect("visible thumbnail bound");
+    let size = |widget: &gtk::Picture| (widget.width_request(), widget.height_request());
     let portrait = thumbnail_css_size(612.0, 792.0, THUMB_CSS_WIDTH);
-    for index in [0, 29] {
-        let waiting = first_child(index);
-        assert!(!waiting.is::<gtk::Picture>());
-        assert_eq!(size(&waiting), portrait, "row {index} reserves its size");
-    }
+    assert!(pic.paintable().is_none(), "not rendered while held");
+    assert_eq!(size(&pic), portrait, "row 0 reserves its size");
+    ui.release_rasters();
     drain_for(&context, 500);
-    let filled = first_child(0);
-    assert!(filled.is::<gtk::Picture>(), "visible rows are rendered");
-    assert_eq!(size(&filled), portrait, "filling a row does not resize it");
+    assert!(pic.paintable().is_some(), "visible row is rendered");
+    assert_eq!(size(&pic), portrait, "filling a row does not resize it");
     // Rotating empties the rows and reserves the turned pages' size.
     ui.rotate(90);
-    let turned = first_child(0);
-    assert!(!turned.is::<gtk::Picture>());
+    assert!(pic.paintable().is_none());
     assert_eq!(
-        size(&turned),
+        size(&pic),
         thumbnail_css_size(792.0, 612.0, THUMB_CSS_WIDTH)
     );
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_activate_mark_navigates_across_layouts_and_high_zoom() {
+    let (ui, path) = search_window("org.omarchy.LectorMarkJumpTest", "mark-jump", &[""; 8]);
+    let context = glib::MainContext::default();
+    let mark_rect = DocumentRect {
+        x: 440.0,
+        y: 680.0,
+        width: 100.0,
+        height: 24.0,
+    };
+    let mark = new_annotation(5, mark_rect, AnnotationKind::Highlight);
+    let id = mark.id.clone();
+    {
+        let mut st = ui.inner.borrow_mut();
+        st.annotations = Some(AnnotationStore::default());
+        st.annotations.as_mut().unwrap().add(&path, mark);
+    }
+    ui.set_layout(LayoutMode::Single);
+    ui.set_zoom(Zoom::Custom(2.5));
+    ui.window.present();
+    drain_for(&context, 300);
+
+    for layout in [LayoutMode::Single, LayoutMode::Dual, LayoutMode::Continuous] {
+        ui.set_layout(layout);
+        ui.goto_page(0);
+        drain_for(&context, 250);
+        assert_eq!(ui.inner.borrow().view.page, 0);
+
+        ui.activate_mark(&id);
+        drain_for(&context, 300);
+
+        let st = ui.inner.borrow();
+        assert_eq!(st.view.page, 5, "mark jump failed in {layout:?}");
+        let geom = st
+            .view
+            .layout
+            .page_geom(5)
+            .expect("target page laid out after mark jump");
+        let (pw, ph) = st.view.doc.as_ref().unwrap().size(5, 0);
+        let bounds =
+            crate::view::annotation_render_bounds(mark_rect, pw, ph, st.view.rotation, geom.scale);
+        let left = geom.x + bounds.x;
+        let top = geom.y + bounds.y;
+        let hadj = ui.scrolled.hadjustment();
+        let vadj = ui.scrolled.vadjustment();
+        assert!(
+            top >= vadj.value() && top + bounds.height <= vadj.value() + vadj.page_size(),
+            "{layout:?}: mark rows {top}..{} outside {}..{}",
+            top + bounds.height,
+            vadj.value(),
+            vadj.value() + vadj.page_size()
+        );
+        assert!(
+            left >= hadj.value() && left + bounds.width <= hadj.value() + hadj.page_size(),
+            "{layout:?}: mark columns {left}..{} outside {}..{}",
+            left + bounds.width,
+            hadj.value(),
+            hadj.value() + hadj.page_size()
+        );
+    }
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_enter_keeps_in_progress_search_running_before_first_match() {
+    let (ui, path) = search_window(
+        "org.omarchy.LectorSearchInProgressTest",
+        "search-in-progress",
+        &[
+            "BT /F1 18 Tf 72 700 Td (intro) Tj ET",
+            "BT /F1 18 Tf 72 700 Td (middle one) Tj ET",
+            "BT /F1 18 Tf 72 700 Td (middle two) Tj ET",
+            "BT /F1 18 Tf 72 700 Td (middle three) Tj ET",
+            "BT /F1 18 Tf 72 700 Td (middle four) Tj ET",
+            "BT /F1 18 Tf 72 700 Td (late_needle) Tj ET",
+        ],
+    );
+    let context = glib::MainContext::default();
+    ui.show_search();
+    ui.search("late_needle");
+    // Page 0 has no hit yet, while idle steps are still pending for pages 1..5.
+    let gen = ui.inner.borrow().search.gen;
+    assert!(ui.inner.borrow().search.hits.is_empty());
+    ui.search_or_step("late_needle");
+    ui.search_or_step(" late_needle ");
+    assert_eq!(
+        ui.inner.borrow().search.gen,
+        gen,
+        "pressing Enter before the first hit must not restart the search"
+    );
+    drain_for(&context, 500);
+    assert_eq!(ui.inner.borrow().search.hits.len(), 1);
+    assert_eq!(ui.inner.borrow().view.page, 5);
+
+    // Closing the find bar clears the searched query so Enter searches again later.
+    ui.hide_search();
+    assert!(ui.inner.borrow().search.query.is_empty());
+    ui.show_search();
+    ui.search_or_step("late_needle");
+    assert_ne!(ui.inner.borrow().search.gen, gen);
+    drain_for(&context, 500);
+    assert_eq!(ui.inner.borrow().search.hits.len(), 1);
+
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_pen_burst_buffers_until_pause_and_preserves_per_stroke_undo() {
+    let (ui, path) = markup_window("org.omarchy.LectorInkBurstTest", "ink-burst");
+    let context = glib::MainContext::default();
+    let ctrl = gdk::ModifierType::CONTROL_MASK;
+    ui.toggle_draw();
+    for i in 0..25 {
+        let y = 60.0 + f64::from(i) * 12.0;
+        let (x0, y0) = page_point(&ui, 80., y);
+        let (x1, y1) = page_point(&ui, 220., y + 6.);
+        ui.drag_begin(x0, y0);
+        ui.drag_update(x1, y1);
+        ui.finish_ink_stroke();
+    }
+    assert_eq!(
+        ink_counts(&ui),
+        (0, 0),
+        "burst stays buffered in memory without rewriting Poppler per stroke"
+    );
+    assert_eq!(
+        ui.pending_ink.borrow().as_ref().map(|g| g.strokes.len()),
+        Some(25)
+    );
+    // Per-stroke undo works while still buffered.
+    assert_eq!(ui.key(Key::z, ctrl), glib::Propagation::Stop);
+    assert_eq!(
+        ui.pending_ink.borrow().as_ref().map(|g| g.strokes.len()),
+        Some(24)
+    );
+    // Waiting for the write pause flushes the whole group in one Poppler update.
+    drain_for(&context, RASTER_HOLD_MS + 300);
+    assert!(ui.pending_ink.borrow().is_none());
+    assert_eq!(ink_counts(&ui), (1, 24));
+    // Per-stroke undo keeps working after the flush.
+    assert_eq!(ui.key(Key::z, ctrl), glib::Propagation::Stop);
+    assert_eq!(ink_counts(&ui), (1, 23));
+
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_queued_page_render_respects_write_pause() {
+    let (ui, path) = markup_window("org.omarchy.LectorQueuedPauseTest", "queued-pause");
+    let context = glib::MainContext::default();
+    let key = page_raster_key(&ui, 0);
+    ui.inner.borrow_mut().raster.clear();
+    assert!(!ui.inner.borrow().raster.contains(&key));
+
+    // Queue a render before pausing, then start the pause immediately.
+    ui.queue_raster(0);
+    ui.hold_rasters();
+    drain_for(&context, 120);
+    assert!(
+        !ui.inner.borrow().raster.contains(&key),
+        "queued idle callback must not render while rasters are held"
+    );
+    assert!(ui.raster_pending.borrow().contains(&0));
+
+    // Releasing the pause lets the pending page render.
+    ui.release_rasters();
+    drain_for(&context, 250);
+    assert!(ui.inner.borrow().raster.contains(&key));
+
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_thumbnails_recycle_beyond_1000_pages_and_drop_offscreen_textures() {
+    let (ui, path) = search_window(
+        "org.omarchy.LectorThumbRecycleTest",
+        "thumb-recycle",
+        &[""; 1200],
+    );
+    let context = glib::MainContext::default();
+    ui.window.present();
+    ui.set_sidebar_visible(true);
+    ui.stack.set_visible_child_name("thumbs");
+    drain_for(&context, 400);
+
+    assert_eq!(
+        ui.thumbs_model.n_items(),
+        1200,
+        "ListView supports documents beyond the old 1,000-page cap"
+    );
+    let bound_top = ui.thumb_pictures.borrow().len();
+    let rendered_top = ui
+        .thumb_pictures
+        .borrow()
+        .values()
+        .filter(|pic| pic.paintable().is_some())
+        .count();
+    assert!(
+        bound_top > 0 && bound_top < 300,
+        "ListView must recycle rows instead of materializing 1200, got {bound_top}"
+    );
+    assert!(
+        rendered_top > 0 && rendered_top <= 20,
+        "only visible thumbnails should hold textures, got {rendered_top}"
+    );
+    assert!(ui
+        .thumb_pictures
+        .borrow()
+        .get(&0)
+        .is_some_and(|pic| pic.paintable().is_some()));
+
+    let vadj = ui.thumbs_sw.vadjustment();
+    let bottom = (vadj.upper() - vadj.page_size()).max(0.0);
+    assert!(bottom > 10_000.0, "1200 thumbnails must scroll far");
+    vadj.set_value(bottom);
+    drain_for(&context, 500);
+
+    assert!(
+        !ui.thumb_pictures
+            .borrow()
+            .get(&0)
+            .is_some_and(|pic| pic.paintable().is_some()),
+        "scrolled-away thumbnail must release its texture"
+    );
+    let rendered_bottom = ui
+        .thumb_pictures
+        .borrow()
+        .values()
+        .filter(|pic| pic.paintable().is_some())
+        .count();
+    assert!(
+        rendered_bottom > 0 && rendered_bottom <= 20,
+        "active thumbnail texture count must stay small after scrolling, got {rendered_bottom}"
+    );
+    assert!(
+        ui.thumb_pictures
+            .borrow()
+            .iter()
+            .any(|(&p, pic)| p >= 1150 && pic.paintable().is_some()),
+        "pages past 1000 must bind and render"
+    );
+
+    ui.hold.borrow_mut().take();
+    ui.window.set_visible(false);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_closing_window_releases_scroll_widget_and_css_provider() {
+    init_test_gtk();
+    let app = Application::builder()
+        .application_id("org.omarchy.LectorReleaseTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let context = glib::MainContext::default();
+    let path = crate::doc::write_test_pdf("release-test", &["hello"]);
+
+    let (scrolled_weak, css_weak, ui_weak) = {
+        let ui = Lector::new(&app);
+        ui.inner.borrow_mut().session = Session::default();
+        ui.open_path(&path, None);
+        ui.window.present();
+        drain_for(&context, 250);
+        let scrolled_weak = ui.scrolled.downgrade();
+        let css_weak = ui.css.downgrade();
+        let ui_weak = Rc::downgrade(&ui);
+        ui.hold.borrow_mut().take();
+        ui.window.destroy();
+        (scrolled_weak, css_weak, ui_weak)
+    };
+    drain_for(&context, 200);
+    assert!(ui_weak.upgrade().is_none(), "Lector controller leaked");
+    assert!(
+        scrolled_weak.upgrade().is_none(),
+        "ScrolledWindow leaked through resize callback cycle"
+    );
+    assert!(
+        css_weak.upgrade().is_none(),
+        "per-window CssProvider remained registered on GdkDisplay"
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a GTK display; run separately"]
+fn actual_arrow_scroll_after_page_jump_is_not_undone_by_restore() {
+    let (ui, path) = search_window(
+        "org.omarchy.LectorArrowRestoreTest",
+        "arrow-restore",
+        &[""; 20],
+    );
+    let context = glib::MainContext::default();
+    ui.set_layout(LayoutMode::Continuous);
+    ui.set_zoom(Zoom::Actual);
+    ui.window.present();
+    drain_for(&context, 300);
+
+    ui.goto_page(5);
+    let before = ui.scrolled.vadjustment().value();
+    assert_eq!(
+        ui.key(Key::Down, gdk::ModifierType::empty()),
+        glib::Propagation::Stop
+    );
+    let after = ui.scrolled.vadjustment().value();
+    assert!(
+        after > before + 20.0,
+        "Down arrow should advance viewport from {before}, got {after}"
+    );
+    drain_for(&context, 200);
+    assert!(
+        (ui.scrolled.vadjustment().value() - after).abs() < 1.0,
+        "restore timer must not snap viewport back from {after} to {}",
+        ui.scrolled.vadjustment().value()
+    );
+
     ui.hold.borrow_mut().take();
     ui.window.set_visible(false);
     std::fs::remove_file(path).unwrap();

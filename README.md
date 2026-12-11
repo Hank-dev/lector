@@ -206,8 +206,9 @@ external link hands it to your system's default application.
 
 Reading history, document paths, and view preferences live in
 `$XDG_CONFIG_HOME/lector/session.toml` (default `~/.config/lector/session.toml`).
-Annotations are stored by Lector in `$XDG_CONFIG_HOME/lector/annotations.toml`
-(falling back to `~/.config/lector/annotations.toml`), never beside the PDF.
+Lector stores highlights and notes in a private file per PDF under
+`$XDG_CONFIG_HOME/lector/annotations/` (default `~/.config/lector/annotations/`).
+It imports the older `annotations.toml` library on first use and keeps the original file.
 Print includes the current rotation and marks; Save a Copy includes form values,
 embedded Add Text answers, and ink drawings, but not Lector sidecar highlights/notes or view rotation. A signature saved for next time lives in
 `$XDG_CONFIG_HOME/lector/signature.toml` until it is deleted from the

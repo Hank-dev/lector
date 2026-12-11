@@ -3,12 +3,6 @@ use super::*;
 impl Lector {
     pub fn present(&self) {
         self.window.present();
-        if let Some(error) = self.inner.borrow().annotation_error.clone() {
-            self.alert(
-                "Could not load annotations",
-                &format!("{error}\n\nThe annotation file will not be modified."),
-            );
-        }
         if let Some(error) = self.inner.borrow().session_error.clone() {
             self.alert(
                 "Could not load reading history",
@@ -60,14 +54,19 @@ impl Lector {
             self.alert("Could not open document", "The file has no pages.");
             return;
         }
-        // Typed but uncommitted text counts as an unsaved change.
+        // Typed but uncommitted text or buffered ink counts as an unsaved change.
         self.commit_text_draft();
+        self.flush_pending_ink();
         if self.pdf_dirty.get() {
             self.confirm_discard(move |ui| ui.adopt_doc(doc));
             return;
         }
         self.finish_edit_mode();
         self.reset_edit_history();
+        let (annotations, annotation_error) = match AnnotationStore::load(&doc.path) {
+            Ok(store) => (Some(store), None),
+            Err(error) => (None, Some(error)),
+        };
         let restore = {
             let mut st = self.inner.borrow_mut();
             st.remember_view();
@@ -94,6 +93,8 @@ impl Lector {
             self.raster_pending.borrow_mut().clear();
             // Keep busy owned by the queued callback until it observes its stale generation.
             st.view.doc = Some(doc);
+            st.annotations = annotations;
+            st.annotation_error = annotation_error.clone();
             st.navigation.clear();
             st.remember_view();
         }
@@ -111,6 +112,12 @@ impl Lector {
         self.update_chrome();
         self.queue_pages_draw();
         self.watch_open_document();
+        if let Some(error) = annotation_error {
+            self.alert(
+                "Could not load annotations",
+                &format!("{error}\n\nThe annotation file will not be modified."),
+            );
+        }
     }
 
     pub(crate) fn ask_password(&self, path: PathBuf) {
@@ -332,6 +339,7 @@ impl Lector {
     /// answer is being edited it is out of the PDF.
     pub(crate) fn print_source(&self) -> Option<(poppler::Document, i32, i32, Vec<Annotation>)> {
         self.commit_text_draft();
+        self.flush_pending_ink();
         let st = self.inner.borrow();
         let doc = st.view.doc.as_ref()?;
         let marks = st
@@ -386,6 +394,7 @@ impl Lector {
 
     pub(crate) fn save_copy(&self) {
         self.commit_text_draft();
+        self.flush_pending_ink();
         let st = self.inner.borrow();
         let Some(doc) = st.view.doc.as_ref() else {
             return;

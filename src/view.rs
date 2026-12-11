@@ -1,4 +1,3 @@
-use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 
 use cairo::{Context, Format, ImageSurface};
@@ -92,6 +91,17 @@ pub struct AnnotationDrawing<'a> {
 pub struct Layout {
     pub pages: Vec<PageGeom>,
     pub scale: f64,
+    pub content_size: (f64, f64),
+}
+
+impl Layout {
+    pub fn empty() -> Self {
+        Self {
+            pages: Vec::new(),
+            scale: 1.0,
+            content_size: layout_content_size(&[]),
+        }
+    }
 }
 
 pub const PAGE_GAP: f64 = 16.0;
@@ -147,20 +157,36 @@ pub fn pages_intersecting_view(
 ) -> Vec<i32> {
     let top = view_top - pad;
     let bottom = view_top + view_h.max(0.0) + pad;
-    pages
+    if pages.len() <= 2 {
+        return pages
+            .iter()
+            .filter(|page| page.y + page.h >= top && page.y <= bottom)
+            .map(|page| page.index)
+            .collect();
+    }
+    let start = pages.partition_point(|page| page.y + page.h < top);
+    pages[start..]
         .iter()
-        .filter(|page| page.y + page.h >= top && page.y <= bottom)
+        .take_while(|page| page.y <= bottom)
         .map(|page| page.index)
         .collect()
 }
 
 pub fn page_at_content_y(pages: &[PageGeom], y: f64) -> i32 {
-    for page in pages {
-        if y < page.y + page.h {
-            return page.index;
+    if pages.len() <= 2 {
+        for page in pages {
+            if y < page.y + page.h {
+                return page.index;
+            }
         }
+        return pages.last().map(|page| page.index).unwrap_or(0);
     }
-    pages.last().map(|page| page.index).unwrap_or(0)
+    let idx = pages.partition_point(|page| page.y + page.h <= y);
+    pages
+        .get(idx)
+        .or_else(|| pages.last())
+        .map(|page| page.index)
+        .unwrap_or(0)
 }
 
 pub fn page_in_view(pages: &[PageGeom], view_top: f64, _view_h: f64) -> i32 {
@@ -226,9 +252,9 @@ pub fn raster_pixel_size(css_w: f64, css_h: f64, dpr: f64) -> (i32, i32) {
 
 pub fn page_scroll_y(pages: &[PageGeom], page: i32) -> f64 {
     pages
-        .iter()
-        .find(|geom| geom.index == page)
-        .map(|geom| (geom.y - 8.0).max(0.0))
+        .binary_search_by_key(&page, |geom| geom.index)
+        .ok()
+        .map(|idx| (pages[idx].y - 8.0).max(0.0))
         .unwrap_or(0.0)
 }
 
@@ -293,108 +319,96 @@ impl RasterKey {
     }
 }
 
+struct CachedRaster {
+    key: RasterKey,
+    surface: ImageSurface,
+    stale: bool,
+}
+
 pub struct RasterCache {
-    map: HashMap<RasterKey, ImageSurface>,
-    lru: VecDeque<RasterKey>,
+    // Most recently used first. Fallbacks share the same capacity as exact rasters.
+    entries: Vec<CachedRaster>,
     cap: usize,
-    /// Outdated pixels of edited pages, shown until a new render lands.
-    stale: HashMap<i32, (RasterKey, ImageSurface)>,
 }
 
 impl RasterCache {
     pub fn new(cap: usize) -> Self {
         Self {
-            map: HashMap::new(),
-            lru: VecDeque::new(),
+            entries: Vec::new(),
             cap: cap.max(1),
-            stale: HashMap::new(),
         }
+    }
+
+    fn touch(&mut self, index: usize) -> ImageSurface {
+        self.entries[..=index].rotate_right(1);
+        self.entries[0].surface.clone()
     }
 
     pub fn get(&mut self, key: &RasterKey) -> Option<ImageSurface> {
-        let surf = self.map.get(key)?.clone();
-        self.touch(key);
-        Some(surf)
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| !entry.stale && entry.key == *key)?;
+        Some(self.touch(index))
     }
 
     pub fn get_page(&mut self, wanted: &RasterKey) -> Option<(ImageSurface, i32)> {
-        let compatible = |key: &RasterKey| {
+        let index = self.entries.iter().position(|entry| {
+            let key = &entry.key;
             key.index == wanted.index
                 && key.pdf_mode == wanted.pdf_mode
                 && key.palette == wanted.palette
-        };
-        let delta = |key: &RasterKey| (wanted.rotation - key.rotation).rem_euclid(360);
-        if let Some(key) = self.lru.iter().rev().find(|key| compatible(key)).copied() {
-            return self.get(&key).map(|surface| (surface, delta(&key)));
-        }
-        let (key, surface) = self.stale.get(&wanted.index)?;
-        compatible(key).then(|| (surface.clone(), delta(key)))
+        })?;
+        let rotation = (wanted.rotation - self.entries[index].key.rotation).rem_euclid(360);
+        Some((self.touch(index), rotation))
     }
 
-    /// Drops a page's rasters after its content changed. The newest stays
-    /// available to `get_page` until a new raster of the page is inserted, so
-    /// the page does not blank while it re-renders.
-    pub fn invalidate_page(&mut self, index: i32) {
-        if let Some(key) = self
-            .lru
-            .iter()
-            .rev()
-            .find(|key| key.index == index)
-            .copied()
+    /// Keep the newest version for display while the edited page re-renders.
+    pub fn invalidate_page(&mut self, page: i32) {
+        if let Some(newest) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.key.index == page)
         {
-            if let Some(surface) = self.map.get(&key) {
-                self.stale.insert(index, (key, surface.clone()));
-            }
+            newest.stale = true;
+            let keep = newest.key;
+            self.entries
+                .retain(|entry| entry.key.index != page || entry.key == keep);
         }
-        self.map.retain(|key, _| key.index != index);
-        self.lru.retain(|key| key.index != index);
     }
 
-    /// Sets how many rasters are kept, dropping the least recently used.
+    pub fn retain_visible_fallbacks(&mut self, visible: &[i32]) {
+        self.entries
+            .retain(|entry| !entry.stale || visible.contains(&entry.key.index));
+    }
+
     pub fn set_capacity(&mut self, cap: usize) {
         self.cap = cap.max(1);
-        while self.map.len() > self.cap {
-            let Some(old) = self.lru.pop_front() else {
-                break;
-            };
-            self.map.remove(&old);
-        }
+        self.entries.truncate(self.cap);
     }
 
     pub fn contains(&self, key: &RasterKey) -> bool {
-        self.map.contains_key(key)
+        self.entries
+            .iter()
+            .any(|entry| !entry.stale && entry.key == *key)
     }
 
-    pub fn insert(&mut self, key: RasterKey, surf: ImageSurface) {
-        use std::collections::hash_map::Entry;
-        self.stale.remove(&key.index);
-        match self.map.entry(key) {
-            Entry::Occupied(mut occupied) => {
-                occupied.insert(surf);
-            }
-            Entry::Vacant(vacant) => {
-                vacant.insert(surf);
-                while self.map.len() > self.cap {
-                    if let Some(old) = self.lru.pop_front() {
-                        self.map.remove(&old);
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        self.touch(&key);
+    pub fn insert(&mut self, key: RasterKey, surface: ImageSurface) {
+        self.entries
+            .retain(|entry| entry.key != key && !(entry.stale && entry.key.index == key.index));
+        self.entries.insert(
+            0,
+            CachedRaster {
+                key,
+                surface,
+                stale: false,
+            },
+        );
+        self.entries.truncate(self.cap);
     }
 
     pub fn clear(&mut self) {
-        self.map.clear();
-        self.lru.clear();
-        self.stale.clear();
-    }
-
-    fn touch(&mut self, key: &RasterKey) {
-        self.lru.retain(|item| item != key);
-        self.lru.push_back(*key);
+        self.entries.clear();
     }
 }
 
@@ -627,15 +641,12 @@ impl Layout {
     ) -> Self {
         let n = doc.n_pages;
         if n <= 0 {
-            return Self {
-                pages: Vec::new(),
-                scale: 1.0,
-            };
+            return Self::empty();
         }
 
         let current = current.clamp(0, n - 1);
 
-        match mode {
+        let (pages, scale) = match mode {
             LayoutMode::Single => {
                 let (pw, ph) = doc.size(current, rotation);
                 let scale = scale_for(
@@ -649,8 +660,8 @@ impl Layout {
                 let h = snap_size(ph * scale);
                 let x = centered_origin(w, canvas_extent(w));
                 let y = centered_origin(h, canvas_extent(h));
-                Self {
-                    pages: vec![PageGeom {
+                (
+                    vec![PageGeom {
                         index: current,
                         x,
                         y,
@@ -659,7 +670,7 @@ impl Layout {
                         scale,
                     }],
                     scale,
-                }
+                )
             }
             LayoutMode::Dual => {
                 let (a, b) = dual_spread(current, n, dual_cover);
@@ -708,7 +719,7 @@ impl Layout {
                         scale,
                     });
                 }
-                Self { pages, scale }
+                (pages, scale)
             }
             LayoutMode::Continuous => {
                 // Use first page as the fit reference (Evince-like).
@@ -732,7 +743,7 @@ impl Layout {
                 let canvas_w = canvas_extent(max_w);
                 let canvas_h = canvas_extent(stack_h);
                 let mut y = centered_origin(stack_h, canvas_h);
-                let mut pages = Vec::new();
+                let mut pages = Vec::with_capacity(sizes.len());
                 for (i, (w, h)) in sizes.into_iter().enumerate() {
                     pages.push(PageGeom {
                         index: i as i32,
@@ -744,13 +755,22 @@ impl Layout {
                     });
                     y += h + PAGE_GAP;
                 }
-                Self { pages, scale }
+                (pages, scale)
             }
+        };
+        let content_size = layout_content_size(&pages);
+        Self {
+            pages,
+            scale,
+            content_size,
         }
     }
 
     pub fn page_geom(&self, index: i32) -> Option<PageGeom> {
-        self.pages.iter().copied().find(|p| p.index == index)
+        self.pages
+            .binary_search_by_key(&index, |p| p.index)
+            .ok()
+            .map(|i| self.pages[i])
     }
 }
 
@@ -1179,27 +1199,36 @@ pub fn pdf_rect_to_view(
     rotation: i32,
     rect: &Rectangle,
 ) -> (f64, f64, f64, f64) {
-    let (uw, uh) = doc.size(geom.index, 0);
-    // poppler find_text returns PDF bottom-left coordinates.
-    let x_bl = rect.x1().min(rect.x2());
-    let y_bl = rect.y1().min(rect.y2());
-    let w = (rect.x2() - rect.x1()).abs();
-    let h = (rect.y2() - rect.y1()).abs();
-    let top = uh - y_bl - h;
-    let (dx, dy, dw, dh) = match rotation.rem_euclid(360) {
-        // These are the bounds produced by the same Cairo transforms used
-        // when rendering the page, not merely a width/height swap.
-        90 => (uh - top - h, x_bl, h, w),
-        180 => (uw - x_bl - w, uh - top - h, w, h),
-        270 => (top, uw - x_bl - w, h, w),
-        _ => (x_bl, top, w, h),
-    };
-    (
-        geom.x + dx * geom.scale,
-        geom.y + dy * geom.scale,
-        dw * geom.scale,
-        dh * geom.scale,
-    )
+    let bounds = region_bounds(
+        geom,
+        doc,
+        rotation,
+        search_document_rect(doc, geom.index, rect),
+    );
+    (bounds.x, bounds.y, bounds.width, bounds.height)
+}
+
+/// Poppler returns search hits in bottom-origin PDF coordinates.
+pub fn search_document_rect(doc: &OpenDoc, page: i32, rect: &Rectangle) -> DocumentRect {
+    DocumentRect {
+        x: rect.x1().min(rect.x2()),
+        y: doc.size(page, 0).1 - rect.y1().max(rect.y2()),
+        width: (rect.x2() - rect.x1()).abs(),
+        height: (rect.y2() - rect.y1()).abs(),
+    }
+}
+
+fn region_bounds(
+    geom: &PageGeom,
+    doc: &OpenDoc,
+    rotation: i32,
+    rect: DocumentRect,
+) -> DocumentRect {
+    let (w, h) = doc.size(geom.index, 0);
+    let mut bounds = annotation_render_bounds(rect, w, h, rotation, geom.scale);
+    bounds.x += geom.x;
+    bounds.y += geom.y;
+    bounds
 }
 
 /// Scroll offset along one axis that shows `start..end` in a view of length
@@ -1218,28 +1247,23 @@ pub fn scroll_into_view(start: f64, end: f64, pos: f64, len: f64, margin: f64) -
     ((start + end - len) * 0.5).max(0.0)
 }
 
-/// Content scroll position `(x, y)` that shows search hit `rect` on `page`,
+/// Content scroll position `(x, y)` that shows document region `rect` on `page`,
 /// for a view `(x, y, width, height)`. None while the layout lacks the page.
-pub fn search_hit_scroll(
+pub fn region_scroll(
     pages: &[PageGeom],
     doc: &OpenDoc,
     rotation: i32,
     page: i32,
-    rect: &Rectangle,
+    rect: DocumentRect,
     view: (f64, f64, f64, f64),
     margin: f64,
 ) -> Option<(f64, f64)> {
     let geom = pages.iter().copied().find(|geom| geom.index == page)?;
-    let local = PageGeom {
-        x: 0.0,
-        y: 0.0,
-        ..geom
-    };
-    let (x, y, width, height) = pdf_rect_to_view(&local, doc, rotation, rect);
+    let bounds = region_bounds(&geom, doc, rotation, rect);
     let (view_x, view_y, view_w, view_h) = view;
     Some((
-        scroll_into_view(geom.x + x, geom.x + x + width, view_x, view_w, margin),
-        scroll_into_view(geom.y + y, geom.y + y + height, view_y, view_h, margin),
+        scroll_into_view(bounds.x, bounds.x + bounds.width, view_x, view_w, margin),
+        scroll_into_view(bounds.y, bounds.y + bounds.height, view_y, view_h, margin),
     ))
 }
 
@@ -1840,33 +1864,62 @@ mod tests {
         bottom.set_y1(20.0);
         bottom.set_x2(172.0);
         bottom.set_y2(40.0);
-        let (_, y) = search_hit_scroll(
-            &stacked,
-            &doc,
-            0,
-            0,
-            &bottom,
-            (0.0, 0.0, 200.0, 400.0),
-            24.0,
-        )
-        .unwrap();
+        let bottom = search_document_rect(&doc, 0, &bottom);
+        let (_, y) =
+            region_scroll(&stacked, &doc, 0, 0, bottom, (0.0, 0.0, 200.0, 400.0), 24.0).unwrap();
         assert!(
             y > stacked[0].y + 100.0,
             "a hit near the page bottom must scroll past page top, got {y}"
         );
         assert!(
-            search_hit_scroll(
-                &stacked,
-                &doc,
-                0,
-                1,
-                &bottom,
-                (0.0, 0.0, 200.0, 400.0),
-                24.0
-            )
-            .is_none(),
+            region_scroll(&stacked, &doc, 0, 1, bottom, (0.0, 0.0, 200.0, 400.0), 24.0).is_none(),
             "a page outside the layout has no position yet"
         );
+        for rotation in [0, 90, 180, 270] {
+            let layout = Layout::compute(
+                &doc,
+                LayoutMode::Single,
+                Zoom::Custom(2.0),
+                rotation,
+                0,
+                200.0,
+                300.0,
+                false,
+            );
+            let target = crate::annotations::DocumentRect {
+                x: 420.0,
+                y: 660.0,
+                width: 80.0,
+                height: 24.0,
+            };
+            let (sx, sy) = region_scroll(
+                &layout.pages,
+                &doc,
+                rotation,
+                0,
+                target,
+                (0.0, 0.0, 200.0, 300.0),
+                24.0,
+            )
+            .unwrap();
+            let bounds = region_bounds(&layout.pages[0], &doc, rotation, target);
+            assert!(
+                bounds.x >= sx && bounds.x + bounds.width <= sx + 200.0,
+                "rotation {rotation}: x bounds {}..{} outside {}..{}",
+                bounds.x,
+                bounds.x + bounds.width,
+                sx,
+                sx + 200.0
+            );
+            assert!(
+                bounds.y >= sy && bounds.y + bounds.height <= sy + 300.0,
+                "rotation {rotation}: y bounds {}..{} outside {}..{}",
+                bounds.y,
+                bounds.y + bounds.height,
+                sy,
+                sy + 300.0
+            );
+        }
         std::fs::remove_file(path).expect("remove test PDF");
     }
 
@@ -2130,6 +2183,64 @@ mod tests {
         cache.invalidate_page(3);
         cache.clear();
         assert!(cache.get_page(&key).is_none());
+    }
+
+    #[test]
+    fn edited_rasters_share_the_limit_and_leave_with_the_viewport() {
+        let mut cache = RasterCache::new(2);
+        let key = |index| RasterKey {
+            index,
+            width: 4,
+            height: 4,
+            rotation: 0,
+            pdf_mode: PdfMode::Normal,
+            palette: PdfPalette::default(),
+        };
+        for page in 0..5 {
+            cache.insert(
+                key(page),
+                ImageSurface::create(Format::ARgb32, 4, 4).unwrap(),
+            );
+            cache.invalidate_page(page);
+        }
+        assert!(cache.get_page(&key(2)).is_none());
+        assert!(cache.get_page(&key(3)).is_some());
+        cache.retain_visible_fallbacks(&[4]);
+        assert!(cache.get_page(&key(3)).is_none());
+        assert!(cache.get(&key(4)).is_none());
+        assert!(cache.get_page(&key(4)).is_some());
+        // Fresh inserts replace stale fallbacks and evict stale entries at capacity.
+        cache.insert(key(4), ImageSurface::create(Format::ARgb32, 4, 4).unwrap());
+        assert!(cache.get(&key(4)).is_some());
+        cache.invalidate_page(4);
+        cache.insert(key(5), ImageSurface::create(Format::ARgb32, 4, 4).unwrap());
+        cache.insert(key(6), ImageSurface::create(Format::ARgb32, 4, 4).unwrap());
+        assert!(cache.get_page(&key(4)).is_none());
+    }
+
+    #[test]
+    fn binary_search_layout_helpers_match_linear_scan_on_large_documents() {
+        let pages = stacked_pages(5000, 800.0);
+        let layout = Layout {
+            content_size: layout_content_size(&pages),
+            pages: pages.clone(),
+            scale: 1.0,
+        };
+        assert_eq!(layout.content_size, layout_content_size(&pages));
+        for target in [0, 1, 2499, 4999] {
+            assert_eq!(layout.page_geom(target).map(|g| g.index), Some(target));
+            let y = page_scroll_y(&pages, target);
+            assert_eq!(page_at_content_y(&pages, y + 10.0), target);
+            let got = pages_intersecting_view(&pages, y, 900.0, VIEW_PAGE_PAD);
+            let expected = pages
+                .iter()
+                .filter(|p| p.y + p.h >= y - VIEW_PAGE_PAD && p.y <= y + 900.0 + VIEW_PAGE_PAD)
+                .map(|p| p.index)
+                .collect::<Vec<_>>();
+            assert_eq!(got, expected);
+        }
+        assert!(layout.page_geom(-1).is_none());
+        assert!(layout.page_geom(5000).is_none());
     }
 
     #[test]

@@ -32,7 +32,7 @@ use crate::view::{
     layout_content_size, page_alloc_size, page_in_view, page_paint_size, page_scroll_y,
     pages_intersecting_view, paint_free_text_draft, paint_free_text_frames, paint_ink_polyline,
     paint_raster, preview_rgb, print_content_size, raster_cache_needs_clear,
-    raster_cache_needs_reset, raster_idle_is_stale, raster_page, search_hit_scroll, selected_text,
+    raster_cache_needs_reset, raster_idle_is_stale, raster_page, region_scroll, selected_text,
     selection_highlight_rects, thumbnail, thumbnail_css_size, AnnotationDrawing, Layout,
     LayoutMode, PageDrawing, PdfMode, RasterCache, RasterKey, Selection, TextPreview, Zoom,
     MAX_ZOOM, RASTER_CACHE_PAGES, SEARCH_HIT_MARGIN, THUMB_CSS_WIDTH, VIEW_PAGE_PAD,
@@ -68,6 +68,7 @@ pub struct Lector {
     text_press: RefCell<Option<forms::TextPress>>,
     pen: Cell<Pen>,
     ink_groups: RefCell<HashMap<i32, (crate::doc::InkStyle, poppler::AnnotInk)>>,
+    pending_ink: RefCell<Option<ink::PendingInkGroup>>,
     edit_undo: RefCell<Vec<EditUndo>>,
     edit_bar: EditBar,
     im: gtk::IMMulticontext,
@@ -92,7 +93,10 @@ pub struct Lector {
     sidebar_revealer: Revealer,
     sidebar_btn: ToggleButton,
     stack: Stack,
-    thumbs: ListBox,
+    #[allow(dead_code)]
+    thumbs: gtk::ListView,
+    thumbs_model: gtk::StringList,
+    thumb_pictures: RefCell<HashMap<i32, gtk::Picture>>,
     outline: ListBox,
     marks: ListBox,
     zoom_drop: DropDown,
@@ -115,6 +119,7 @@ pub struct Lector {
     note_item: Button,
     delete_annotation_item: Button,
     document_menu_items: RefCell<Vec<gtk::Widget>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     thumbs_sw: ScrolledWindow,
     page_widgets: RefCell<Vec<(i32, DrawingArea)>>,
     rendered_structure: RefCell<Option<PageStructure>>,
@@ -141,6 +146,15 @@ pub struct Lector {
 
 #[derive(Clone)]
 pub(crate) struct Handle(pub(crate) Weak<Lector>);
+
+impl Drop for Lector {
+    fn drop(&mut self) {
+        if let Some(timer) = self.raster_hold.borrow_mut().take() {
+            timer.remove();
+        }
+        theme::remove_provider(&self.css);
+    }
+}
 
 impl Handle {
     pub(crate) fn get(&self) -> Option<Rc<Lector>> {

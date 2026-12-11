@@ -16,10 +16,6 @@ impl Lector {
         window.add_css_class("lector-window");
         window.set_titlebar(None::<&gtk::Box>);
 
-        let (annotations, annotation_error) = match AnnotationStore::load() {
-            Ok(store) => (Some(store), None),
-            Err(error) => (None, Some(error)),
-        };
         let (session, session_error) = match Session::load() {
             Ok(session) => (session, None),
             Err(error) => (Session::default(), Some(error)),
@@ -34,8 +30,8 @@ impl Lector {
             theme,
             session,
             session_error,
-            annotations,
-            annotation_error,
+            annotations: None,
+            annotation_error: None,
             ignore_zoom_dropdown: false,
             ignore_scroll: false,
             ignore_menu_checks: false,
@@ -220,9 +216,14 @@ impl Lector {
         file_banner.set_child(Some(&file_row));
 
         // --- side pane ---
-        let thumbs = ListBox::new();
+        let thumbs_model = gtk::StringList::new(&[]);
+        let thumbs_selection = gtk::SingleSelection::new(Some(thumbs_model.clone()));
+        thumbs_selection.set_autoselect(false);
+        thumbs_selection.set_can_unselect(true);
+        let thumbs_factory = gtk::SignalListItemFactory::new();
+        let thumbs = gtk::ListView::new(Some(thumbs_selection), Some(thumbs_factory.clone()));
         thumbs.add_css_class("lector-thumbs");
-        thumbs.set_selection_mode(gtk::SelectionMode::Single);
+        thumbs.set_single_click_activate(true);
         let outline = ListBox::new();
         outline.add_css_class("lector-outline");
         outline.set_selection_mode(gtk::SelectionMode::Single);
@@ -310,6 +311,7 @@ impl Lector {
             text_press: RefCell::new(None),
             pen: Cell::new(Pen::default()),
             ink_groups: RefCell::new(HashMap::new()),
+            pending_ink: RefCell::new(None),
             edit_undo: RefCell::new(Vec::new()),
             edit_bar,
             im: im.clone(),
@@ -333,6 +335,8 @@ impl Lector {
             sidebar_btn: sidebar_btn.clone(),
             stack: stack.clone(),
             thumbs: thumbs.clone(),
+            thumbs_model: thumbs_model.clone(),
+            thumb_pictures: RefCell::new(HashMap::new()),
             outline: outline.clone(),
             marks: marks.clone(),
             zoom_drop: zoom_drop.clone(),
@@ -670,7 +674,6 @@ impl Lector {
                 let h = h.clone();
                 let last = last.clone();
                 let pending = pending.clone();
-                let sw = scrolled.clone();
                 move || {
                     if pending.get() {
                         return;
@@ -679,13 +682,15 @@ impl Lector {
                     let h = h.clone();
                     let last = last.clone();
                     let pending = pending.clone();
-                    let sw = sw.clone();
                     let mut tries = 0_u8;
                     glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-                        let sz = (sw.width(), sw.height());
+                        let Some(ui) = h.get() else {
+                            pending.set(false);
+                            return glib::ControlFlow::Break;
+                        };
+                        let sz = (ui.scrolled.width(), ui.scrolled.height());
                         let applied = !allocation_changed(last.get(), sz)
-                            || h.get()
-                                .is_none_or(|ui| ui.on_resize(sz.0 as f64, sz.1 as f64));
+                            || ui.on_resize(sz.0 as f64, sz.1 as f64);
                         tries = tries.saturating_add(1);
                         // A view restore defers resizes; retry until it ends
                         // instead of losing this size (about one second).
@@ -1027,19 +1032,59 @@ impl Lector {
                 }
             }
         });
-        thumbs_sw.vadjustment().connect_value_changed({
+        thumbs_factory.connect_setup(|_, obj| {
+            let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            nav::setup_thumb_item(item);
+        });
+        thumbs_factory.connect_bind({
             let h = h.clone();
-            move |_| {
+            move |_, obj| {
+                let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+                    return;
+                };
                 if let Some(ui) = h.get() {
-                    ui.schedule_thumbs();
+                    ui.bind_thumb_item(item);
                 }
             }
         });
-        thumbs.connect_row_activated({
+        thumbs_factory.connect_unbind({
             let h = h.clone();
-            move |_, row| {
+            move |_, obj| {
+                let Some(item) = obj.downcast_ref::<gtk::ListItem>() else {
+                    return;
+                };
+                nav::unbind_thumb_item(item, h.get().as_deref());
+            }
+        });
+        {
+            let adj = thumbs_sw.vadjustment();
+            let h_scroll = h.clone();
+            let thumbs_weak = thumbs.downgrade();
+            adj.connect_value_changed(move |_| {
+                if let Some(thumbs) = thumbs_weak.upgrade() {
+                    let h = h_scroll.clone();
+                    thumbs.add_tick_callback(move |_, _| {
+                        if let Some(ui) = h.get() {
+                            ui.schedule_thumbs();
+                        }
+                        glib::ControlFlow::Break
+                    });
+                }
+            });
+            let h_size = h.clone();
+            adj.connect_page_size_notify(move |_| {
+                if let Some(ui) = h_size.get() {
+                    ui.schedule_thumbs();
+                }
+            });
+        }
+        thumbs.connect_activate({
+            let h = h.clone();
+            move |_, pos| {
                 if let Some(ui) = h.get() {
-                    ui.navigate_to_page(row.index());
+                    ui.navigate_to_page(pos as i32);
                 }
             }
         });
@@ -1103,6 +1148,7 @@ impl Lector {
             move |_| {
                 if let Some(ui) = h.get() {
                     ui.commit_text_draft();
+                    ui.flush_pending_ink();
                     if ui.pdf_dirty.get() {
                         ui.confirm_discard(|ui| ui.window.close());
                         return glib::Propagation::Stop;

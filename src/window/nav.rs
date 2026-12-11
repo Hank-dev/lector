@@ -380,7 +380,10 @@ impl Lector {
             st.thumb_gen = st.thumb_gen.wrapping_add(1);
         }
         self.ignore_marks.set(true);
-        for list in [&self.thumbs, &self.outline, &self.marks] {
+        self.thumbs_model
+            .splice(0, self.thumbs_model.n_items(), &[]);
+        self.thumb_pictures.borrow_mut().clear();
+        for list in [&self.outline, &self.marks] {
             while let Some(child) = list.first_child() {
                 list.remove(&child);
             }
@@ -432,48 +435,50 @@ impl Lector {
     }
 
     pub(crate) fn rebuild_thumbs(&self) {
-        let st = self.inner.borrow();
-        let Some(doc) = st.view.doc.as_ref() else {
-            return;
+        let n = {
+            let st = self.inner.borrow();
+            let Some(doc) = st.view.doc.as_ref() else {
+                return;
+            };
+            doc.n_pages.max(0) as usize
         };
-        let n = doc.n_pages;
-        let cap = n.min(1000);
-        drop(st);
         {
             let mut st = self.inner.borrow_mut();
             st.thumb_gen = st.thumb_gen.wrapping_add(1);
         }
-        for i in 0..cap {
-            let row = gtk::ListBoxRow::new();
-            let col = GtkBox::new(Orientation::Vertical, 4);
-            col.set_margin_top(8);
-            col.set_margin_bottom(8);
-            col.set_margin_start(10);
-            col.set_margin_end(10);
-            col.set_widget_name(THUMB_COLUMN);
-            col.append(&thumb_placeholder(self.thumb_css_size(i)));
-            let lab = Label::new(Some(&format!("{}", i + 1)));
-            lab.add_css_class("dim-label");
-            col.append(&lab);
-            row.set_child(Some(&col));
-            self.thumbs.append(&row);
+        let labels = (1..=n).map(|i| i.to_string()).collect::<Vec<_>>();
+        let refs = labels.iter().map(String::as_str).collect::<Vec<_>>();
+        self.thumbs_model
+            .splice(0, self.thumbs_model.n_items(), &refs);
+    }
+
+    pub(crate) fn bind_thumb_item(&self, item: &gtk::ListItem) {
+        let pos = item.position();
+        if pos == gtk::INVALID_LIST_POSITION {
+            return;
         }
-        if n > cap {
-            let row = gtk::ListBoxRow::new();
-            let lab = Label::new(Some(&format!("… {n} pages")));
-            lab.add_css_class("dim-label");
-            lab.set_margin_top(8);
-            lab.set_margin_bottom(8);
-            row.set_child(Some(&lab));
-            row.set_sensitive(false);
-            self.thumbs.append(&row);
+        let page = pos as i32;
+        let Some((pic, lab)) = thumb_item_widgets(item) else {
+            return;
+        };
+        lab.set_text(&format!("{}", page + 1));
+        pic.set_paintable(None::<&gdk::Paintable>);
+        let (cw, ch) = self.thumb_css_size(page);
+        pic.set_size_request(cw, ch);
+        {
+            let mut map = self.thumb_pictures.borrow_mut();
+            map.retain(|_, existing| existing != &pic);
+            map.insert(page, pic);
+        }
+        if self.inner.borrow().pane.sidebar == Sidebar::Thumbs {
+            self.schedule_thumbs();
         }
     }
 
     /// CSS size of a page's thumbnail in the current rotation. Rows reserve
     /// it before the thumbnail is rendered, so the list keeps its length and
     /// does not jump while thumbnails fill in.
-    fn thumb_css_size(&self, page: i32) -> (i32, i32) {
+    pub(crate) fn thumb_css_size(&self, page: i32) -> (i32, i32) {
         let st = self.inner.borrow();
         let (width, height) = st
             .view
@@ -643,76 +648,70 @@ impl Lector {
             return;
         };
         self.inner.borrow_mut().pane.targeted_annotation = Some(annotation.id.clone());
-        self.scroll_to_annotation(&annotation);
+        self.scroll_to_region(annotation.page, annotation.rect);
         self.update_annotation_actions();
         self.queue_pages_draw();
-        self.rebuild_marks();
+        self.sync_marks_selection();
         if matches!(annotation.kind, AnnotationKind::Note { .. }) {
             self.edit_note(&annotation);
         }
     }
 
-    pub(crate) fn scroll_to_annotation(&self, annotation: &Annotation) {
-        let y = {
-            let st = self.inner.borrow();
-            let Some(doc) = st.view.doc.as_ref() else {
-                return;
-            };
-            let Some(geom) = st.view.layout.page_geom(annotation.page) else {
-                return;
-            };
-            let (page_width, page_height) = doc.size(annotation.page, 0);
-            let bounds = document_rect_to_display(
-                annotation.rect,
-                page_width,
-                page_height,
-                st.view.rotation,
-            );
-            geom.y + bounds.y * geom.scale - SEARCH_HIT_MARGIN
-        };
-        {
+    pub(crate) fn scroll_to_region(&self, page: i32, rect: DocumentRect) {
+        let layout = {
             let mut st = self.inner.borrow_mut();
-            let n = st.view.doc.as_ref().map(|doc| doc.n_pages).unwrap_or(1);
-            st.view.page = annotation.page.clamp(0, (n - 1).max(0));
-        }
-        self.update_chrome();
-        self.inner.borrow_mut().ignore_scroll = true;
-        if self.inner.borrow().view.layout_mode != LayoutMode::Continuous {
-            self.inner.borrow_mut().ignore_scroll = false;
-            self.reflow_restore(ViewRestore::CurrentPage);
+            if !st
+                .view
+                .doc
+                .as_ref()
+                .is_some_and(|doc| (0..doc.n_pages).contains(&page))
+            {
+                return;
+            }
+            st.view.page = page;
+            st.remember_view();
+            st.view.layout_mode
+        };
+        let restore = ViewRestore::Region { page, rect };
+        if layout != LayoutMode::Continuous {
+            self.reflow_restore(restore);
             return;
         }
-        let v = self.scrolled.vadjustment();
-        v.set_value(clamp_adjustment(
-            y.max(0.0),
-            v.lower(),
-            v.upper(),
-            v.page_size(),
-        ));
+        self.update_chrome();
+        {
+            let mut st = self.inner.borrow_mut();
+            st.layout_gen = st.layout_gen.wrapping_add(1);
+            st.ignore_scroll = true;
+        }
+        self.apply_view_restore(restore);
         self.inner.borrow_mut().ignore_scroll = false;
-        self.sync_visible_page_widgets();
-        self.ensure_visible_rasters();
     }
 
     /// Drops the thumbnail of a changed page; the visible ones are filled
     /// again now, others when the thumbnails are shown.
     pub(crate) fn refresh_thumb(&self, page: i32) {
-        if let Some(row) = self.thumbs.row_at_index(page) {
-            drop_thumb_picture(&row, self.thumb_css_size(page));
+        if let Some(pic) = self.thumb_pictures.borrow().get(&page).cloned() {
+            pic.set_paintable(None::<&gdk::Paintable>);
+            let (cw, ch) = self.thumb_css_size(page);
+            pic.set_size_request(cw, ch);
         }
         if self.inner.borrow().pane.sidebar == Sidebar::Thumbs {
             self.schedule_thumbs();
         }
     }
 
-    /// Like [`Self::refresh_thumb`] for every page, e.g. after a rotation.
+    /// Like [`Self::refresh_thumb`] for every visible page, e.g. after a rotation.
     pub(crate) fn refresh_all_thumbs(&self) {
-        let mut child = self.thumbs.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            if let Ok(row) = widget.downcast::<gtk::ListBoxRow>() {
-                drop_thumb_picture(&row, self.thumb_css_size(row.index()));
-            }
+        let bound = self
+            .thumb_pictures
+            .borrow()
+            .iter()
+            .map(|(page, pic)| (*page, pic.clone()))
+            .collect::<Vec<_>>();
+        for (page, pic) in bound {
+            pic.set_paintable(None::<&gdk::Paintable>);
+            let (cw, ch) = self.thumb_css_size(page);
+            pic.set_size_request(cw, ch);
         }
         if self.inner.borrow().pane.sidebar == Sidebar::Thumbs {
             self.schedule_thumbs();
@@ -736,41 +735,46 @@ impl Lector {
         if self.inner.borrow().pane.sidebar != Sidebar::Thumbs || self.rasters_held() {
             return;
         }
-        let v = self.thumbs_sw.vadjustment();
-        let top = v.value();
-        let bot = top + v.page_size().max(1.0);
-        let pdf_mode = self.inner.borrow().view.pdf_mode;
-        let mut filled = 0;
-        let mut child = self.thumbs.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            let Ok(row) = widget.downcast::<gtk::ListBoxRow>() else {
-                continue;
-            };
-            let Some(bounds) = row.compute_bounds(&self.thumbs) else {
-                continue;
-            };
-            let y = bounds.y() as f64;
-            let h = bounds.height() as f64;
-            if y + h < top - 80.0 || y > bot + 80.0 {
+        let mut bound = self
+            .thumb_pictures
+            .borrow()
+            .iter()
+            .map(|(page, pic)| (*page, pic.clone()))
+            .collect::<Vec<_>>();
+        bound.sort_by_key(|(page, _)| *page);
+        let mut pending = Vec::new();
+        let mut any_mapped = false;
+        let has_bound = !bound.is_empty();
+        for (page, pic) in bound {
+            // GtkListView marks offscreen pooled/focused rows child-invisible
+            // (unmapped). Drop their textures and render only mapped rows.
+            if !pic.is_mapped() {
+                if pic.paintable().is_some() {
+                    pic.set_paintable(None::<&gdk::Paintable>);
+                }
                 continue;
             }
-            // The row that only says how many pages follow has no column.
-            let Some(col) = row
-                .child()
-                .and_downcast::<GtkBox>()
-                .filter(|col| col.widget_name() == THUMB_COLUMN)
-            else {
+            any_mapped = true;
+            if pic.paintable().is_none() {
+                pending.push((page, pic));
+            }
+        }
+        if has_bound && !any_mapped && self.thumbs.is_mapped() {
+            let h = Handle(self.me.borrow().clone());
+            glib::timeout_add_local_once(Duration::from_millis(16), move || {
+                if let Some(ui) = h.get() {
+                    ui.fill_visible_thumbs(gen);
+                }
+            });
+            return;
+        }
+        let pdf_mode = self.inner.borrow().view.pdf_mode;
+        let dpr = self.page_dpr();
+        let mut filled = 0;
+        for (page, pic) in pending {
+            if pic.paintable().is_some() {
                 continue;
-            };
-            let Some(placeholder) = col
-                .first_child()
-                .filter(|child| !child.is::<gtk::Picture>())
-            else {
-                continue;
-            };
-            let page = row.index();
-            let dpr = self.page_dpr();
+            }
             let surf = {
                 let st = self.inner.borrow();
                 let Some(doc) = st.view.doc.as_ref() else {
@@ -788,13 +792,9 @@ impl Lector {
             };
             if let Some(surf) = surf {
                 if let Some(tex) = surface_texture(&surf) {
-                    let pic = gtk::Picture::for_paintable(&tex);
-                    pic.set_can_shrink(true);
-                    pic.set_content_fit(gtk::ContentFit::Contain);
                     let (cw, ch) = self.thumb_css_size(page);
                     pic.set_size_request(cw, ch);
-                    col.remove(&placeholder);
-                    col.prepend(&pic);
+                    pic.set_paintable(Some(&tex));
                     filled += 1;
                     if filled >= 2 {
                         let h = Handle(self.me.borrow().clone());
@@ -813,25 +813,38 @@ impl Lector {
 
 const THUMB_COLUMN: &str = "thumb-col";
 
-/// What a thumbnail row shows until its thumbnail is rendered.
-fn thumb_placeholder((width, height): (i32, i32)) -> GtkBox {
-    let placeholder = GtkBox::new(Orientation::Vertical, 0);
-    placeholder.set_size_request(width, height);
-    placeholder.set_halign(gtk::Align::Center);
-    placeholder
+pub(crate) fn setup_thumb_item(item: &gtk::ListItem) {
+    let col = GtkBox::new(Orientation::Vertical, 4);
+    col.set_margin_top(8);
+    col.set_margin_bottom(8);
+    col.set_margin_start(10);
+    col.set_margin_end(10);
+    col.set_widget_name(THUMB_COLUMN);
+    let pic = gtk::Picture::new();
+    pic.set_can_shrink(true);
+    pic.set_content_fit(gtk::ContentFit::Contain);
+    pic.set_halign(gtk::Align::Center);
+    let lab = Label::new(None);
+    lab.add_css_class("dim-label");
+    col.append(&pic);
+    col.append(&lab);
+    item.set_child(Some(&col));
 }
 
-/// Empties a thumbnail row so the fill pass renders it again, at `size`.
-fn drop_thumb_picture(row: &gtk::ListBoxRow, size: (i32, i32)) {
-    let Some(col) = row
-        .child()
-        .and_downcast::<GtkBox>()
-        .filter(|col| col.widget_name() == THUMB_COLUMN)
-    else {
-        return;
-    };
-    if let Some(shown) = col.first_child() {
-        col.remove(&shown);
+pub(crate) fn unbind_thumb_item(item: &gtk::ListItem, ui: Option<&Lector>) {
+    if let Some((pic, _)) = thumb_item_widgets(item) {
+        pic.set_paintable(None::<&gdk::Paintable>);
+        if let Some(ui) = ui {
+            ui.thumb_pictures
+                .borrow_mut()
+                .retain(|_, existing| existing != &pic);
+        }
     }
-    col.prepend(&thumb_placeholder(size));
+}
+
+fn thumb_item_widgets(item: &gtk::ListItem) -> Option<(gtk::Picture, Label)> {
+    let col = item.child().and_downcast::<GtkBox>()?;
+    let pic = col.first_child().and_downcast::<gtk::Picture>()?;
+    let lab = pic.next_sibling().and_downcast::<Label>()?;
+    Some((pic, lab))
 }

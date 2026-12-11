@@ -4,6 +4,7 @@ use std::path::Path;
 use gtk::gdk::Key;
 use gtk::{gdk, gio, glib};
 
+use crate::annotations::DocumentRect;
 use crate::doc::{outline_item_has_children, OpenDoc};
 use crate::session::Session;
 use crate::view::{Layout, LayoutMode, PageGeom, Selection, Zoom, MAX_ZOOM};
@@ -831,8 +832,11 @@ pub(crate) enum ViewRestore {
     Anchor(ViewportAnchor),
     CurrentPage,
     Location(ViewLocation),
-    /// Bring search hit `n` into view once the layout shows its page.
-    SearchHit(usize),
+    /// Bring a mark or search hit into view once its page is laid out.
+    Region {
+        page: i32,
+        rect: DocumentRect,
+    },
 }
 
 /// Name suggested by Save a Copy. Never the open file's own name, which the
